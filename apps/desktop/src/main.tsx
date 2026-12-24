@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   ArrowRight,
   ArrowUp,
   BookOpen,
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   Cloud,
   Copy,
@@ -21,17 +20,15 @@ import {
   Layers3,
   LayoutTemplate,
   LockKeyhole,
-  Minus,
   Mic,
   Trash2,
   RotateCcw,
+  Save,
   Square,
-  ExternalLink,
   Monitor,
   Moon,
   Sun,
   PanelLeft,
-  Pencil,
   Plus,
   Search,
   Settings2,
@@ -40,7 +37,6 @@ import {
   Undo2,
   Upload,
   X,
-  ZoomIn,
 } from "lucide-react";
 import "@fontsource-variable/inter";
 import "@fontsource-variable/space-grotesk";
@@ -48,7 +44,8 @@ import "@fontsource/space-mono/latin-400.css";
 import "@fontsource-variable/noto-sans-arabic";
 import "./style.css";
 import "./theme.css";
-import { DocumentEditor } from "./DocumentEditor";
+import { Editor, type EditorHandle } from "./Editor";
+import { editorFor, extensionOf } from "./office";
 import { Guide } from "./Guide";
 import { usePreferences } from "./preferences";
 import { fieldNames, fillPreview, skillFiles } from "./fields";
@@ -83,6 +80,8 @@ type Job = {
   cloud: boolean;
   source: string;
   status: string;
+  origin: string | null;
+  saved: string | null;
   findings?: {
     rule: string;
     expected?: string;
@@ -96,6 +95,7 @@ type Workspace = {
   jobs: Job[];
   provider: string;
   local: boolean;
+  letterhead: boolean;
 };
 type Panel = "templates" | "skills" | "jobs" | "editor" | "guide";
 type Modal =
@@ -196,16 +196,20 @@ function App() {
     jobs: [],
     provider: "",
     local: false,
+    letterhead: false,
   });
   const [panel, setPanel] = useState<Panel>("templates");
-  const [editing, setEditing] = useState(false);
   const [blank, setBlank] = useState("");
   const [trash, setTrash] = useState<Job[]>();
   const [deleting, setDeleting] = useState<Job>();
   const jobs = trash ?? ws.jobs;
-  const [native, setNative] = useState<
-    { changes: string[] } | "waiting" | null
-  >(null);
+  // The editor keeps its own state. A new number loads the stored file afresh.
+  const [loaded, setLoaded] = useState(0);
+  const [ready, setReady] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [progress, setProgress] = useState("");
+  const [losses, setLosses] = useState<{ list: string[]; as: boolean }>();
+  const editor = useRef<EditorHandle>(null);
   const [listening, setListening] = useState(false);
   const [speechArabic, setSpeechArabic] = useState(false);
   const [modal, setModal] = useState<Modal>("");
@@ -232,26 +236,19 @@ function App() {
   const [prompt, setPrompt] = useState(""),
     [plan, setPlan] = useState(""),
     [asked, setAsked] = useState("");
-  const [preview, setPreview] = useState(""),
-    [page, setPage] = useState(1),
-    [zoom, setZoom] = useState(100),
-    [review, setReview] = useState(false);
+  const [review, setReview] = useState(false);
   const input = useRef<HTMLInputElement>(null),
     chat = useRef<HTMLDivElement>(null);
   const t = (en: string, ar: string) => (arabic ? ar : en);
   const current = panel === "editor" ? job : undefined;
-  const extension = current?.document.split(".").pop() || "docx";
-  const editor =
-    extension === "xlsx"
-      ? "GridCraft"
-      : extension === "pptx"
-        ? "DeckCraft"
-        : "WordCraft";
+  const extension = extensionOf(current?.document ?? "") ?? "docx";
+  const editorName = editorFor(`.${extension}`)?.name;
   const word = extension === "docx";
-  const sessionLocked = !!native || listening;
+  const unsaved = !!current && (dirty || current.saved !== current.revision);
   const preferences = usePreferences(modal === "settings", ws.local);
   const visible = (text: string) =>
     text.toLowerCase().includes(search.toLowerCase());
+  const thinking = busy && !!asked;
   const reload = async () => setWs(await call<Workspace>("job_list"));
   const perform = async (fn: () => Promise<void>) => {
     setError("");
@@ -279,29 +276,79 @@ function App() {
     }
   }, [notice]);
   useEffect(() => {
-    setPreview("");
-    if (!current || review || !word) return;
-    let live = true;
-    call<string>("preview_get", { id: current.id, page })
-      .then((img) => {
-        if (live) setPreview(img);
-      })
-      .catch((e) => {
-        if (live) setError(String(e));
-      });
-    return () => {
-      live = false;
-    };
-  }, [current?.revision, page, review, word]);
-  useEffect(() => {
     chat.current?.scrollTo(0, chat.current.scrollHeight);
-  }, [plan, job]);
+  }, [plan, job, asked]);
+  /** Keep work typed in the editor as a version, without reloading it. */
+  const flush = async (known?: string): Promise<Job | undefined> => {
+    if (!current) return undefined;
+    if (!known && (!dirty || !ready || !editor.current)) return current;
+    const data = known ?? (await editor.current!.save());
+    const updated = await call<Job>("document_sync", {
+      id: current.id,
+      revision: current.revision,
+      data,
+    });
+    setDirty(false);
+    setJob(updated);
+    return updated;
+  };
+  /** Load the stored file again after it changed outside the editor. */
+  const show = (j: Job) => {
+    setJob(j);
+    setReady(false);
+    setDirty(false);
+    setLoaded((n) => n + 1);
+  };
+  const bridge = useRef({ flush });
+  bridge.current = { flush };
+  useEffect(() => {
+    type Request = {
+      closing?: boolean;
+      id: number;
+      method: string;
+      params: { done?: number; total?: number };
+    };
+    const page = new Channel<Request>();
+    page.onmessage = async ({ closing, id, method, params }) => {
+      if (closing) {
+        try {
+          await bridge.current.flush();
+          await invoke("app_close");
+        } catch (e) {
+          setError(`${e}. Your last edits are not kept. Close again to quit.`);
+        }
+        return;
+      }
+      let reply;
+      try {
+        if (method === "cowork.progress") {
+          setProgress(`${params.done} / ${params.total}`);
+          reply = { value: null };
+        } else if (!editor.current) throw new Error("The editor is not open.");
+        else if (method === "cowork.save")
+          reply = { value: await editor.current.save() };
+        else reply = { value: await editor.current.request(method, params) };
+      } catch (e) {
+        reply = { error: e instanceof Error ? e.message : String(e) };
+      }
+      await invoke("editor_reply", { id, reply });
+    };
+    void invoke("editor_connect", { page }).catch((e) => setError(String(e)));
+  }, []);
   const close = () => {
     setModal("");
     setError("");
     setKey("");
     setFiles({});
   };
+  const leave = (next: Panel) =>
+    dirty
+      ? perform(async () => {
+          await flush();
+          navigate(next);
+          await reload();
+        })
+      : navigate(next);
   const navigate = (next: Panel) => {
     setTrash(undefined);
     setPanel(next);
@@ -312,10 +359,8 @@ function App() {
     setPrompt("");
   };
   const open = (j: Job) => {
-    setJob(j);
-    setPage(1);
+    show(j);
     setReview(false);
-    setZoom(100);
     navigate("editor");
     close();
   };
@@ -373,41 +418,69 @@ function App() {
   const send = (text: string) =>
     perform(async () => {
       if (!current || !text.trim()) return;
-      const r = await call<{ description: string }>("chat_send", {
-        id: current.id,
-        text,
-      });
       setAsked(text);
-      setPlan(r.description);
       setPrompt("");
-    });
-  const launchNative = async () => {
-    if (!current || native || busy || plan || listening) return;
-    setError("");
-    setNative("waiting");
-    try {
-      const result = await call<{ changes: string[] } | null>("native_open", {
-        id: current.id,
-        revision: current.revision,
-      });
-      setNative(result);
-      if (!result) setNotice("Editor closed without saved changes.");
-    } catch (e) {
-      setNative(null);
-      setError(String(e));
-    }
-  };
-  const decideNative = (allow: boolean) =>
-    perform(async () => {
-      const updated = await call<Job>("native_decide", {
-        id: current?.id,
-        allow,
-      });
-      setNative(null);
-      if (allow) {
-        await saved(updated);
-        setNotice("Desktop changes saved. Undo is available.");
+      try {
+        await flush();
+        const r = await call<{ plan?: string; job?: Job }>("chat_send", {
+          id: current.id,
+          text,
+        });
+        if (r.plan) setPlan(r.plan);
+        else {
+          setAsked("");
+          setJob(r.job);
+        }
+      } catch (e) {
+        setAsked("");
+        setPrompt(text);
+        throw e;
       }
+    });
+  const store = async (as: boolean, allow = false, known?: string) => {
+    const latest = await flush(known);
+    if (!latest) return;
+    const r = await call<{ job?: Job; losses?: string[]; backup?: string }>(
+      "job_save",
+      {
+        id: latest.id,
+        as: as || !latest.origin,
+        name: latest.origin ? latest.document : `${latest.title}.${extension}`,
+        allow,
+      },
+    );
+    if (r.losses) {
+      setLosses({ list: r.losses, as });
+      return;
+    }
+    setLosses(undefined);
+    setJob(r.job);
+    setNotice(
+      r.backup
+        ? t(`Saved. Backup: ${r.backup}`, `تم الحفظ. النسخة السابقة: ${r.backup}`)
+        : t("Saved", "تم الحفظ"),
+    );
+    await reload();
+  };
+  const saveRef = useRef(store);
+  saveRef.current = store;
+  const canSave = !!current && !busy && !plan && !modal && !losses;
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (canSave) void perform(() => saveRef.current(e.shiftKey));
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [canSave]);
+  const undo = () =>
+    perform(async () => {
+      const latest = await flush();
+      show(await call<Job>("run_undo", { id: latest?.id }));
+      await reload();
+      setNotice(t("Previous version restored", "تمت استعادة النسخة السابقة"));
     });
   const dictate = async () => {
     if (listening) {
@@ -436,11 +509,29 @@ function App() {
   const decide = (allow: boolean) =>
     perform(async () => {
       setPlan("");
-      setAsked("");
-      const j = await call<Job>("chat_decide", { id: current?.id, allow });
-      if (allow) {
-        await saved(j);
-        setNotice(t("New version saved", "تم حفظ نسخة جديدة"));
+      if (!allow) setAsked("");
+      const live = ready;
+      try {
+        const j = await call<Job>("chat_decide", {
+          id: current?.id,
+          allow,
+          live,
+        });
+        if (!allow) return;
+        // The open editor already holds the result it was watched making.
+        if (live) {
+          setJob(j);
+          setDirty(false);
+        } else show(j);
+        await reload();
+        setNotice(t("Done. Undo is available.", "تم. يمكنك التراجع."));
+      } catch (e) {
+        // Drop a half-finished edit and show the last good version.
+        show(await call<Job>("job_get", { id: current?.id }));
+        throw e;
+      } finally {
+        setAsked("");
+        setProgress("");
       }
     });
   const tabs: [Panel, typeof FileText, string][] = [
@@ -486,12 +577,12 @@ function App() {
   );
   return (
     <div className={"app " + (collapsed ? "collapsed" : "")}>
-      <aside inert={editing || sessionLocked || !!deleting}>
+      <aside inert={busy || listening || !!deleting}>
         <div className="brand">
           <Mark />
           Cowork <em>Lite</em>
         </div>
-        <button className="primary new" onClick={() => navigate("templates")}>
+        <button className="primary new" onClick={() => leave("templates")}>
           <Plus />
           {t("New job", "مهمة جديدة")}
         </button>
@@ -500,7 +591,7 @@ function App() {
             <button
               key={k}
               className={panel === k ? "active" : ""}
-              onClick={() => navigate(k)}
+              onClick={() => leave(k)}
             >
               <Icon />
               {text}
@@ -513,7 +604,13 @@ function App() {
             <button
               key={j.id}
               className={current?.id === j.id ? "active" : ""}
-              onClick={() => open(j)}
+              onClick={() =>
+                perform(async () => {
+                  if (current?.id === j.id) return;
+                  await flush();
+                  open(await call<Job>("job_get", { id: j.id }));
+                })
+              }
             >
               <FileText />
               <span dir="auto">{j.title}</span>
@@ -540,7 +637,7 @@ function App() {
           </button>
         </div>
       </aside>
-      <main inert={editing || !!native || !!deleting}>
+      <main inert={!!deleting}>
         <header inert={listening}>
           <button
             aria-label="Toggle sidebar"
@@ -564,15 +661,37 @@ function App() {
           </span>
           {current ? (
             <>
+              <span className="saveState" role="status">
+                {unsaved
+                  ? t("Not saved to your file", "غير محفوظ في ملفك")
+                  : t("Saved", "محفوظ")}
+              </span>
               <button
-                className="primary editDocument"
-                disabled={busy || !!plan}
-                onClick={launchNative}
+                className="primary"
+                disabled={!canSave || !unsaved}
+                title={current.origin ?? undefined}
+                onClick={() => perform(() => store(false))}
               >
-                <ExternalLink />
-                {t(`Open in ${editor}`, `فتح في ${editor}`)}
+                <Save />
+                {t("Save", "حفظ")}
               </button>
-              <button className="border" onClick={() => setModal("export")}>
+              <button
+                className="border"
+                disabled={!canSave}
+                onClick={() => perform(() => store(true))}
+              >
+                {t("Save as", "حفظ باسم")}
+              </button>
+              <button
+                className="border"
+                disabled={busy || !!plan}
+                onClick={() =>
+                  perform(async () => {
+                    await flush();
+                    setModal("export");
+                  })
+                }
+              >
                 <Download />
                 {t("Export", "تصدير")}
               </button>
@@ -636,6 +755,37 @@ function App() {
                   <button onClick={() => newOfficeFile("pptx")}>
                     <Plus />
                     Presentation
+                  </button>
+                  <button
+                    disabled={busy}
+                    title={t(
+                      "New Word drafts start from this file's header, footer and logo",
+                      "تبدأ مسودات وورد الجديدة بترويسة هذا الملف وتذييله وشعاره",
+                    )}
+                    onClick={() =>
+                      perform(async () => {
+                        await call(
+                          ws.letterhead ? "letterhead_clear" : "letterhead_set",
+                        );
+                        await reload();
+                        setNotice(
+                          ws.letterhead
+                            ? t(
+                                "Letterhead removed. Existing drafts keep theirs.",
+                                "أزيلت الترويسة. تحتفظ المسودات الحالية بترويستها.",
+                              )
+                            : t(
+                                "Letterhead set. New Word drafts will use it.",
+                                "تم تعيين الترويسة للمسودات الجديدة.",
+                              ),
+                        );
+                      })
+                    }
+                  >
+                    {ws.letterhead ? <X /> : <FileText />}
+                    {ws.letterhead
+                      ? t("Remove letterhead", "إزالة ترويسة المكتب")
+                      : t("Set office letterhead", "تعيين ترويسة المكتب")}
                   </button>
                 </div>
               )}
@@ -878,57 +1028,6 @@ function App() {
               )}
             </section>
           </div>
-        ) : !word ? (
-          <div className="scroll">
-            <section className="library">
-              <div className="guide">
-                <FileText />
-                <div>
-                  <h2>{current.document}</h2>
-                  <p>
-                    {extension === "xlsx"
-                      ? "Edit cells and formulas in GridCraft."
-                      : "Edit slides and layouts in DeckCraft."}{" "}
-                    Save the working copy and quit the editor to review changes
-                    here.
-                  </p>
-                  <button
-                    className="primary"
-                    disabled={busy}
-                    onClick={launchNative}
-                  >
-                    Launch {editor}
-                    <ExternalLink />
-                  </button>
-                  {current.previous && (
-                    <button
-                      onClick={() =>
-                        perform(async () =>
-                          saved(
-                            await call<Job>("run_undo", { id: current.id }),
-                          ),
-                        )
-                      }
-                    >
-                      <Undo2 />
-                      Undo last edit
-                    </button>
-                  )}
-                </div>
-              </div>
-              <h2 className="sectionHead">
-                {extension === "xlsx" ? "Sheet names" : "Slide text"} ·{" "}
-                {extension.toUpperCase()}
-              </h2>
-              <pre dir="auto">
-                {current.body || "Open the desktop editor to see this file."}
-              </pre>
-              <p>
-                Outline only (up to 100 entries). Chat editing is currently
-                available for Word drafts only.
-              </p>
-            </section>
-          </div>
         ) : (
           <div className="workspace">
             <section className="viewer" inert={listening}>
@@ -937,44 +1036,40 @@ function App() {
                   className={!review ? "chosen" : ""}
                   onClick={() => setReview(false)}
                 >
-                  {t("Preview", "معاينة")}
+                  {editorName}
                 </button>
                 <button
                   className={review ? "chosen" : ""}
-                  onClick={() => setReview(true)}
+                  onClick={() =>
+                    perform(async () => {
+                      await flush();
+                      setReview(true);
+                    })
+                  }
                 >
                   {t("Review", "مراجعة")}
                 </button>
                 <div className="spacer" />
-                <button
-                  disabled={busy || !!plan}
-                  onClick={() => setEditing(true)}
-                >
-                  <Pencil />
-                  {t("Quick text edit", "تعديل سريع")}
-                </button>
-                {!review && (
-                  <>
-                    <button
-                      aria-label="Zoom out"
-                      className="icon"
-                      onClick={() => setZoom(Math.max(60, zoom - 10))}
-                    >
-                      <Minus />
-                    </button>
-                    {zoom}%
-                    <button
-                      aria-label="Zoom in"
-                      className="icon"
-                      onClick={() => setZoom(Math.min(200, zoom + 10))}
-                    >
-                      <ZoomIn />
-                    </button>
-                  </>
+                {current.previous && (
+                  <button disabled={busy || !!plan} onClick={undo}>
+                    <Undo2 />
+                    {t("Undo last edit", "التراجع")}
+                  </button>
                 )}
               </div>
-              <div className="canvas" key={current.revision}>
-                {review ? (
+              <div className="canvas" inert={!!plan || busy}>
+                <Editor
+                  key={`${current.id}-${loaded}`}
+                  id={current.id}
+                  ref={editor}
+                  arabic={arabic}
+                  onDirty={setDirty}
+                  onReady={() => setReady(true)}
+                  onSave={(data) =>
+                    void perform(() => saveRef.current(false, false, data))
+                  }
+                />
+                {review && (
                   <div className="review">
                     <h3>{t("Paragraph review", "مراجعة الفقرات")}</h3>
                     {current.source && (
@@ -1020,56 +1115,8 @@ function App() {
                       )}
                     </p>
                   </div>
-                ) : preview ? (
-                  <img
-                    alt="Word document preview"
-                    className="doc"
-                    title="Open in WordCraft"
-                    onClick={() => {
-                      void launchNative();
-                    }}
-                    style={{ width: zoom + "%" }}
-                    src={preview}
-                  />
-                ) : (
-                  <div className="empty">
-                    {error
-                      ? t("Preview unavailable", "المعاينة غير متاحة")
-                      : t("Rendering page…", "تحميل الصفحة…")}
-                  </div>
                 )}
               </div>
-              <footer>
-                <FileText />
-                {
-                  current.body
-                    .split(/\s+/)
-                    .filter((x) => x && !x.startsWith("#")).length
-                }{" "}
-                {t("words", "كلمة")}
-                <div className="spacer" />
-                {!review && (
-                  <>
-                    <button
-                      aria-label="Previous page"
-                      className="icon"
-                      disabled={page === 1}
-                      onClick={() => setPage(page - 1)}
-                    >
-                      <ChevronLeft />
-                    </button>
-                    {t("Page", "صفحة")} {page}
-                    <button
-                      aria-label="Next page"
-                      className="icon"
-                      disabled={!preview}
-                      onClick={() => setPage(page + 1)}
-                    >
-                      <ChevronRight />
-                    </button>
-                  </>
-                )}
-              </footer>
             </section>
             <section className="chat">
               <div className="toolbar" inert={listening}>
@@ -1089,17 +1136,20 @@ function App() {
                 <h3>{t("How can I help?", "كيف يمكنني المساعدة؟")}</h3>
                 <p>
                   {t(
-                    "I can edit this draft. You’ll see a plan before anything changes.",
+                    "Ask for any edit or ask about this file. You’ll see a plan before anything changes.",
                     "سأعرض خطة قبل تعديل المسودة.",
                   )}
                 </p>
                 <div className="suggestions">
                   {[
-                    "Make all headings bold and 14 point",
-                    ...(current.body.includes("AED 5,000")
-                      ? ["Change the rent to AED 6,000"]
-                      : []),
-                    "Translate to Arabic",
+                    ...(word
+                      ? [
+                          "Make all headings bold and 14 point",
+                          "Translate to Arabic",
+                        ]
+                      : extension === "xlsx"
+                        ? ["Make the header row bold", "What is in this workbook?"]
+                        : ["Make all slide titles bold", "Summarise this deck"]),
                   ].map((x) => (
                     <button
                       disabled={!!plan || busy}
@@ -1122,27 +1172,22 @@ function App() {
                     {m.text}
                   </div>
                 ))}
-                {current.previous && !plan && (
-                  <button
-                    className="link"
-                    onClick={() =>
-                      perform(async () => {
-                        await saved(
-                          await call<Job>("run_undo", { id: current.id }),
-                        );
-                        setNotice("Previous version restored");
-                      })
-                    }
-                  >
-                    <Undo2 />
-                    {t("Undo last edit", "التراجع")}
-                  </button>
+                {asked && (
+                  <div className="user" dir="auto">
+                    {asked}
+                  </div>
+                )}
+                {thinking && (
+                  <div className="working" role="status">
+                    {t("Working on it…", "جار العمل…")} {progress}
+                    <button className="border" onClick={() => invoke("chat_stop")}>
+                      <Square />
+                      {t("Stop", "إيقاف")}
+                    </button>
+                  </div>
                 )}
                 {plan && (
                   <>
-                    <div className="user" dir="auto">
-                      {asked}
-                    </div>
                     <div className="plan">
                       <strong>{t("Proposed changes", "تغييرات مقترحة")}</strong>
                       <p dir="auto">{plan}</p>
@@ -1229,8 +1274,12 @@ function App() {
               </div>
               <div className="mode">
                 {t(
-                  "Local edit commands · Draft only",
-                  "أوامر محلية · مسودة فقط",
+                  current.cloud
+                    ? `Assistant: ${ws.provider} · Draft only`
+                    : "Assistant: on this computer · Draft only",
+                  current.cloud
+                    ? `المساعد: ${ws.provider} · مسودة فقط`
+                    : "المساعد: على هذا الجهاز · مسودة فقط",
                 )}
               </div>
             </section>
@@ -1276,66 +1325,42 @@ function App() {
           </section>
         </div>
       )}
-      {native && (
+      {losses && (
         <div className="overlay">
-          <section className="modal" role="dialog" aria-label={editor}>
-            {native === "waiting" ? (
-              <>
-                <h2>Editing in {editor}</h2>
-                <p>
-                  Use Save in {editor}, then quit that application to return
-                  here. Save As creates a separate file that Cowork Lite won’t
-                  import automatically.
-                </p>
-                <p>The original file and previous version are unchanged.</p>
-              </>
-            ) : (
-              <>
-                <h2>Keep changes from {editor}?</h2>
-                <p>
-                  Review detected differences, including any unexpected losses.
-                  The check cannot verify formatting or every Office feature.
-                </p>
-                <pre>
-                  {native.changes.join("\n") ||
-                    "File changed. No tracked text or structure differences."}
-                </pre>
-                <div className="actions">
-                  <button disabled={busy} onClick={() => decideNative(false)}>
-                    Keep previous
-                  </button>
-                  <button
-                    className="primary"
-                    disabled={busy}
-                    onClick={() => decideNative(true)}
-                  >
-                    Save new version
-                    <Check />
-                  </button>
-                </div>
-              </>
-            )}
+          <section
+            className="modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="lossTitle"
+          >
+            <h2 id="lossTitle">
+              {t("Save without these?", "الحفظ بدون هذه العناصر؟")}
+            </h2>
+            <p>
+              {t(
+                "The new version no longer has the items below. Your current file is kept as a backup either way.",
+                "لا تحتوي النسخة الجديدة على العناصر التالية. ستبقى نسخة احتياطية من ملفك الحالي.",
+              )}
+            </p>
+            <pre dir="auto">{losses.list.join("\n")}</pre>
+            <div className="actions">
+              <button
+                autoFocus
+                disabled={busy}
+                onClick={() => setLosses(undefined)}
+              >
+                {t("Cancel", "إلغاء")}
+              </button>
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() => perform(() => store(losses.as, true))}
+              >
+                {t("Save anyway", "حفظ على أي حال")}
+              </button>
+            </div>
           </section>
         </div>
-      )}
-      {editing && current && (
-        <DocumentEditor
-          job={current}
-          arabic={arabic}
-          onClose={() => setEditing(false)}
-          onSave={async (lines) => {
-            const updated = await call<Job>("manual_edit", {
-              id: current.id,
-              revision: current.revision,
-              lines,
-            });
-            setEditing(false);
-            await perform(async () => {
-              await saved(updated);
-              setNotice("Manual edits saved. Undo is available.");
-            });
-          }}
-        />
       )}
       {modal && (
         <div
@@ -1571,7 +1596,7 @@ function App() {
               <>
                 {titleInput}
                 <p>
-                  Create a blank .{blank} file, then open it in{" "}
+                  Create a blank .{blank} file and edit it here in{" "}
                   {blank === "xlsx" ? "GridCraft" : "DeckCraft"}.
                 </p>
               </>
@@ -1690,7 +1715,7 @@ function App() {
                 {current && (
                   <>
                     <label>
-                      Translation model
+                      Model for this job
                       <input
                         value={model}
                         onChange={(e) => setModel(e.target.value)}
@@ -1704,17 +1729,16 @@ function App() {
                         checked={cloud}
                         onChange={(e) => setCloud(e.target.checked)}
                       />
-                      Text from this job will be sent to {ws.provider}. Check
+                      Text from this job will be sent to {ws.provider} for
+                      edits and translation. Check
                       that your client allows this.
                     </label>
                   </>
                 )}
                 <p>
-                  <LockKeyhole /> Cloud translation is off for new jobs. Local
-                  editing uses fixed commands.{" "}
-                  {ws.local
-                    ? "Offline Reader enabled. The model is verified on first use."
-                    : "Local inference is not enabled in this build."}
+                  <LockKeyhole /> New jobs stay on this computer. The Doer plans
+                  edits and the Reader translates. With your own key switched on
+                  for a job, both use that provider instead.
                 </p>
               </>
             )}
@@ -1754,7 +1778,7 @@ function App() {
       )}
       {(error || busy || notice) && (
         <div role="status" className={"toast " + (error ? "error" : "")}>
-          {busy ? "Working…" : error || notice}
+          {error || (busy ? "Working…" : notice)}
           {error && (
             <button aria-label="Dismiss" onClick={() => setError("")}>
               <X />

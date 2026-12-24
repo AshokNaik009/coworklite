@@ -67,6 +67,22 @@ impl Store {
         )?;
         Ok((serde_json::from_str(&raw)?, hash))
     }
+    /// Whether this job has kept a version with these exact bytes.
+    pub fn holds(&self, job: &str, hash: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revision WHERE job_id=?1 AND sha256=?2)",
+            [job, hash],
+            |r| r.get(0),
+        )?)
+    }
+    /// Hash of the version the job started from.
+    pub fn first(&self, job: &str) -> Result<String> {
+        Ok(self.0.query_row(
+            "SELECT sha256 FROM revision WHERE job_id=?1 ORDER BY rowid LIMIT 1",
+            [job],
+            |r| r.get(0),
+        )?)
+    }
     pub fn save(&mut self, job: &Job, hash: &str, action: &str) -> Result<()> {
         let tx = self.0.transaction()?;
         let now: String =

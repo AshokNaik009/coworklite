@@ -39,6 +39,15 @@ pub struct Job {
     #[serde(default)]
     pub findings: Vec<serde_json::Value>,
     pub messages: Vec<Message>,
+    /// The person's own file, when this job was opened from one or saved to one.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// SHA-256 of that file when the app last read or wrote it.
+    #[serde(default)]
+    pub origin_hash: String,
+    /// The revision that file holds.
+    #[serde(default)]
+    pub saved: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

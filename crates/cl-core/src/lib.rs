@@ -1,10 +1,15 @@
+mod agent;
+mod files;
 mod library;
-mod native;
-use native::OfficeFormat;
+use files::OfficeFormat;
 
-use cl_craft::{WordAction, package::snapshot, word};
+use agent::{Document, Outcome};
+pub use cl_craft::Surface;
+use cl_craft::actions::{self, Action, Item};
+use cl_craft::{Headless, WordAction, package::snapshot, slide_image, word};
 use cl_store::Store;
-use cl_types::{Job, Message, Result, Skill, Template};
+pub use cl_types::Result;
+use cl_types::{Job, Message, Skill, Template};
 use library::field;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -13,29 +18,29 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 pub struct Engine {
     store: Store,
     base: PathBuf,
     bin: PathBuf,
-    pending: Option<(String, String, String, Edit)>,
-    handoff: Option<native::Handoff>,
+    pending: Option<Pending>,
+    window: Option<Box<dyn Surface + Send>>,
+    planner: Option<Planner>,
     #[cfg(feature = "local")]
     active_model: Option<String>,
 }
 
-static STOPPED: AtomicBool = AtomicBool::new(false);
+/// Stands in for the model in tests: messages and schema in, reply out.
+pub type Planner = Box<dyn FnMut(&Value, &Value) -> Result<String> + Send>;
+
 pub fn shutdown() {
     stop();
     #[cfg(feature = "local")]
     cl_llm::local::shutdown();
 }
 pub fn stop() {
-    STOPPED.store(true, Ordering::Release);
-    #[cfg(feature = "local")]
-    cl_llm::local::cancel();
+    cl_llm::cancel();
 }
 
 #[cfg(feature = "local")]
@@ -43,11 +48,23 @@ pub fn load_verified(dir: &Path, role: &str) -> Result<String> {
     cl_llm::local::load(role, cl_models::weight(dir, role)?)
 }
 
+/// A plan the person has not answered yet, tied to the revision it was made for.
+struct Pending {
+    job: String,
+    revision: String,
+    request: String,
+    description: String,
+    edit: Edit,
+}
+
 enum Edit {
-    Manual(Vec<String>),
-    Replace(String, String),
-    Format(Vec<String>, u8),
-    Rewrite(String, String),
+    Actions {
+        actions: Vec<Action>,
+        items: Vec<Item>,
+        sheets: Vec<String>,
+        expected: Vec<Item>,
+        deletes: bool,
+    },
     Translate,
 }
 
@@ -158,7 +175,8 @@ impl Engine {
             base,
             bin: bin.canonicalize()?,
             pending: None,
-            handoff: None,
+            window: None,
+            planner: None,
             #[cfg(feature = "local")]
             active_model: None,
         })
@@ -250,6 +268,9 @@ impl Engine {
             source: String::new(),
             findings: vec![],
             messages: vec![],
+            origin: None,
+            origin_hash: String::new(),
+            saved: None,
         };
         if job.title.chars().count() > 100 || job.client.chars().count() > 100 {
             return Err("Use shorter job and client names.".into());
@@ -285,16 +306,26 @@ impl Engine {
             write_new(&intake, &bytes)?;
             write_new(&root.join("intake.sha256"), hash.as_bytes())?;
             write_new(&out, &bytes)?;
+            job.origin = source.canonicalize()?.to_str().map(String::from);
+            job.origin_hash.clone_from(&hash);
+            job.saved = Some(job.revision.clone());
             self.store.save(&job, &hash, "job_create")?;
             return Ok(json!(job));
         } else {
             let template: Template =
                 serde_json::from_value(self.library_item("template", field(data, "template")?)?)?;
             job.body = library::fill(&template, &data["values"])?;
+            // Start from the office's own headed paper when there is one.
+            let paper = self.base.join(files::LETTERHEAD);
+            let copy = root.join(files::LETTERHEAD);
+            let headed = paper.exists() && data["letterhead"] != false;
+            if headed {
+                write_new(&copy, &read(&paper)?)?;
+            }
             word(
                 &self.bin,
                 &root,
-                None,
+                headed.then_some(copy.as_path()),
                 WordAction::Create(&job.body),
                 Some(&out),
             )?;
@@ -302,250 +333,326 @@ impl Engine {
         self.persist_new(&job, &out, "job_create")
     }
 
-    fn plan(&mut self, job: &Job, request: &str) -> Result<Value> {
-        self.pending = None;
-        let lower = request.to_lowercase();
-        let replace = Regex::new(
-            r#"(?i)^(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+?)(?:\s+everywhere)?$"#,
-        )?;
-        let (edit, description) = if lower.starts_with("translate") || lower.starts_with("ترجم")
-        {
-            if !job.source.is_empty() {
-                return Err(
-                    "This draft has already been translated. Undo to the English version first."
-                        .into(),
-                );
-            }
-            if self.root(job)?.join("intake.docx").exists() {
-                return Err("Only template drafts support translation in this build. Imported Word parts must be preserved.".into());
-            }
-            if !job.cloud && !cfg!(feature = "local") {
-                return Err(
-                    "Translation needs an enabled provider for this job. No text has been sent."
-                        .into(),
-                );
-            }
-            (
-                Edit::Translate,
-                format!(
-                    "Translate {} paragraphs to Arabic with {}. The English version will be retained.",
-                    job.body.lines().filter(|l| !l.is_empty()).count(),
-                    if job.cloud {
-                        cl_llm::PROVIDER
-                    } else {
-                        "the local Reader (draft quality)"
-                    }
-                ),
-            )
-        } else if let Some(m) = replace.captures(request) {
-            let mut from = m[1].trim_matches(['"', '“', '”']).to_owned();
-            let mut to = m[2].trim_matches(['"', '“', '”']).to_owned();
-            if let Some(pair) = reference(&job.body, &from, &to)? {
-                (from, to) = pair;
-            }
-            if from.eq_ignore_ascii_case("the rent") || from.eq_ignore_ascii_case("rent") {
-                let money = Regex::new(r"AED\s+[0-9][0-9,.]*[0-9]")?;
-                let matches: Vec<_> = money.find_iter(&job.body).collect();
-                if matches.len() != 1 {
-                    return Err("Specify the exact amount to replace.".into());
-                }
-                from = matches[0].as_str().into();
-            }
-            if from.is_empty() || from == to || to.is_empty() || to.len() > 512 {
-                return Err("Specify two different, nonempty values.".into());
-            }
-            let locations: Vec<_> = job
-                .body
-                .lines()
-                .enumerate()
-                .filter(|(_, s)| s.contains(&from))
-                .map(|(i, s)| format!("Paragraph {}: {}", i + 1, s))
-                .collect();
-            if locations.is_empty() {
-                return Err("No exact matches in this document.".into());
-            }
-            let text = format!(
-                "Replace “{from}” with “{to}” in {} place(s).\n{}",
-                job.body.matches(&from).count(),
-                locations.join("\n")
-            );
-            (Edit::Replace(from, to), text)
-        } else if lower.contains("heading") && lower.contains("bold") {
-            let size = Regex::new(r"\b([0-9]{1,3})\s*(?:pt|point)")?
-                .captures(&lower)
-                .and_then(|m| m[1].parse::<u8>().ok())
-                .unwrap_or(14);
-            let headings: Vec<_> = job
-                .body
-                .lines()
-                .filter_map(|s| s.strip_prefix("## ").map(String::from))
-                .collect();
-            if headings.is_empty() || !(8..=72).contains(&size) {
-                return Err(
-                    "Choose a template with section headings and a size from 8 to 72 pt.".into(),
-                );
-            }
-            let text = format!("Make {} headings bold at {size} pt.", headings.len());
-            (Edit::Format(headings, size), text)
-        } else if let Some(m) =
-            Regex::new(r"(?i)^rewrite paragraph (\d+) as (.+)$")?.captures(request)
-        {
-            let n = m[1].parse::<usize>()?;
-            let from = job
-                .body
-                .lines()
-                .nth(n.checked_sub(1).ok_or("Number paragraphs from 1")?)
-                .ok_or("Paragraph not found")?;
-            if from.is_empty() || from.starts_with('#') || job.body.matches(from).count() != 1 {
-                return Err("Choose one unique body paragraph.".into());
-            }
-            (
-                Edit::Rewrite(from.into(), m[2].into()),
-                format!("Track a change to paragraph {n}:\n{}", &m[2]),
-            )
-        } else {
-            return Err("Try “Replace AED 5,000 with AED 6,000”, “Make all headings bold and 14 point”, or “Rewrite paragraph 5 as …”.".into());
-        };
-        self.pending = Some((job.id.clone(), job.revision.clone(), request.into(), edit));
-        Ok(json!({"description":description}))
+    /// Replace the model with scripted answers. For tests only.
+    pub fn with_planner(mut self, planner: Planner) -> Self {
+        self.planner = Some(planner);
+        self
     }
 
-    fn apply(&mut self, mut job: Job, allow: bool) -> Result<Value> {
-        let (job_id, rev, request, edit) = self.pending.take().ok_or("No pending plan")?;
-        if job_id != job.id || rev != job.revision {
-            return Err("Draft changed. Rehearse again.".into());
+    /// Connect the editor that is open inside the app window.
+    pub fn set_window(&mut self, window: Box<dyn Surface + Send>) {
+        self.window = Some(window);
+    }
+
+    fn model_ready(&self, job: &Job) -> bool {
+        job.cloud || self.planner.is_some() || (cfg!(feature = "local") && self.has_weight("doer"))
+    }
+
+    fn has_weight(&self, role: &str) -> bool {
+        cl_models::inventory(&cl_models::directory(&self.base))
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["role"] == role && m["state"] == "Downloaded")
+    }
+
+    fn open_headless(&self, job: &Job) -> Result<Headless> {
+        let format = OfficeFormat::for_job(job)?;
+        Headless::open(format.editor, &self.bin, &self.root(job)?, &self.path(job)?)
+    }
+
+    fn plan(&mut self, job: &Job, request: &str) -> Result<Outcome> {
+        let lower = request.to_lowercase();
+        if lower.starts_with("translate") && !lower.contains("english") || lower.starts_with("ترجم")
+        {
+            return Ok(Outcome::Translate);
+        }
+        let ext = OfficeFormat::for_job(job)?.ext;
+        let mut session = self.open_headless(job)?;
+        let items = actions::outline(&mut session, ext)?;
+        let sheets = actions::sheet_names(&mut session, ext)?;
+        drop(session);
+        let document = Document {
+            ext,
+            items: &items,
+            sheets: &sheets,
+        };
+        if !self.model_ready(job) {
+            return agent::phrases(&document, &job.body, request);
+        }
+        if let Some(planner) = &mut self.planner {
+            return agent::plan(&document, job, request, planner);
+        }
+        #[cfg(feature = "local")]
+        if !job.cloud {
+            self.ensure_loaded("doer")?;
+        }
+        let cloud = job.cloud.then_some(job.model.as_str());
+        agent::plan(&document, job, request, &mut |messages, schema| {
+            cl_llm::complete(&cl_llm::Ask {
+                role: "doer",
+                cloud,
+                messages: messages.clone(),
+                schema: schema.clone(),
+                temperature: 0.2,
+                limit: 2000,
+            })
+        })
+    }
+
+    /// Answer one chat message. Every request ends in something the person can
+    /// read later: a plan, an answer or the reason it failed.
+    fn chat(&mut self, mut job: Job, request: &str) -> Result<Value> {
+        self.pending = None;
+        cl_llm::begin();
+        let outcome = self.plan(&job, request).and_then(|outcome| {
+            Ok(match outcome {
+                Outcome::Translate => {
+                    let text = self.plan_translation(&job)?;
+                    Err((Edit::Translate, text))
+                }
+                Outcome::Edit(list, rehearsal, note) => {
+                    let ext = OfficeFormat::for_job(&job)?.ext;
+                    let mut session = self.open_headless(&job)?;
+                    let edit = Edit::Actions {
+                        actions: list,
+                        items: actions::outline(&mut session, ext)?,
+                        sheets: actions::sheet_names(&mut session, ext)?,
+                        expected: rehearsal.items,
+                        deletes: rehearsal.deletes,
+                    };
+                    Err((edit, format!("{}{note}", rehearsal.description)))
+                }
+                Outcome::Say(text) => Ok(text),
+            })
+        });
+        let (role, text) = match outcome {
+            Ok(Err((edit, description))) => {
+                self.pending = Some(Pending {
+                    job: job.id.clone(),
+                    revision: job.revision.clone(),
+                    request: request.into(),
+                    description: description.clone(),
+                    edit,
+                });
+                return Ok(json!({"plan":description}));
+            }
+            Ok(Ok(text)) => ("assistant", text),
+            Err(e) => ("notice", e.to_string()),
+        };
+        job.messages.push(message("user", request));
+        job.messages.push(message(role, &text));
+        self.store.save(&job, "", "chat")?;
+        Ok(json!({"job":job}))
+    }
+
+    fn plan_translation(&self, job: &Job) -> Result<String> {
+        if OfficeFormat::for_job(job)?.ext != "docx" {
+            return Err("Translation works on Word documents in this build.".into());
+        }
+        if !job.source.is_empty() {
+            return Err(
+                "This draft has already been translated. Undo to the English version first.".into(),
+            );
+        }
+        if !job.cloud && !(cfg!(feature = "local") && self.has_weight("reader")) {
+            return Err("Translation needs the Reader model or your own API key. Set one up in Settings. No text has been sent.".into());
+        }
+        Ok(format!(
+            "Translate {} paragraphs to Arabic with {}, right to left. Tables, pictures and page layout stay. Headers and footers are left as they are. The English version is kept.",
+            job.body
+                .lines()
+                .filter(|l| l.chars().any(char::is_alphabetic))
+                .count(),
+            if job.cloud {
+                cl_llm::PROVIDER
+            } else {
+                "the Reader on this computer (draft quality)"
+            }
+        ))
+    }
+
+    fn apply(&mut self, mut job: Job, allow: bool, live: bool) -> Result<Value> {
+        let plan = self.pending.take().ok_or("No pending plan")?;
+        if plan.job != job.id || plan.revision != job.revision {
+            return Err("The document changed after this plan was made. Ask again.".into());
         }
         if !allow {
             return Ok(json!(job));
         }
-        let root = self.root(&job)?;
-        let input = self.path(&job)?;
-        if root.join("intake.docx").exists() && !matches!(edit, Edit::Manual(_)) {
-            let check = root.join(format!("check-{}.docx", id()));
-            word(
-                &self.bin,
-                &root,
-                Some(&input),
-                WordAction::Copy,
-                Some(&check),
-            )?;
-            let original = snapshot(&read(&input)?, "word/document.xml")?;
-            let changes = original.changes(&snapshot(&read(&check)?, "word/document.xml")?);
-            if !changes.is_empty() {
-                return Err(format!(
-                    "Edit stopped: WordCraft could not preserve the document. {}",
-                    changes.join("; ")
-                )
-                .into());
-            }
-        }
-        job.previous = Some(job.revision.clone());
-        job.revision = id();
-        let output = root.join(format!("{}.docx", job.revision));
-        STOPPED.store(false, Ordering::Release);
-        let mut expected = None;
-        let before;
-        let action = match &edit {
-            Edit::Manual(lines) => {
-                let mut package = snapshot(&read(&input)?, "word/document.xml")?;
-                before = package.paragraphs()?.to_vec();
-                let old: Vec<_> = job.body.split('\n').collect();
-                if old.len() != lines.len() || before.len() != lines.len() {
-                    return Err(
-                        "The document layout does not match the editor. No changes saved.".into(),
-                    );
-                }
-                let mut body = Vec::new();
-                for ((original, actual), new) in old.iter().zip(&before).zip(lines) {
-                    if new.contains('\r') || (!job.source.is_empty() && new.contains('\n')) {
-                        return Err("Keep translated paragraphs aligned with their source.".into());
-                    }
-                    let marker = original
-                        .strip_suffix(actual)
-                        .ok_or("Cannot safely match this paragraph to the Word file.")?;
-                    body.push(format!("{marker}{new}"));
-                }
-                if lines == &before {
-                    return Err("No changes to save.".into());
-                }
-                job.body = body.join("\n");
-                package
-                    .expect_paragraphs(lines.join("\n").split('\n').map(String::from).collect())?;
-                expected = Some(package);
-                WordAction::Manual(&before, lines)
-            }
-            Edit::Replace(a, b) => {
-                job.body = job.body.replace(a, b);
-                WordAction::Replace(a, b)
-            }
-            Edit::Format(lines, size) => WordAction::Headings(lines.clone(), *size),
-            Edit::Rewrite(a, b) => {
-                job.body = job.body.replacen(a, b, 1);
-                WordAction::Rewrite(a, b)
+        cl_llm::begin();
+        let mut note = String::new();
+        let bytes = match &plan.edit {
+            Edit::Actions {
+                actions,
+                items,
+                sheets,
+                expected,
+                deletes,
+            } => {
+                let plan = Change {
+                    actions,
+                    items,
+                    sheets,
+                    expected,
+                    deletes: *deletes,
+                    tracked: true,
+                };
+                self.edit(&job, &plan, live)?
             }
             Edit::Translate => {
-                if job.cloud && job.model.is_empty() {
-                    return Err("No active translation provider".into());
-                }
-                #[cfg(feature = "local")]
-                if !job.cloud {
-                    self.ensure_loaded("reader")?;
-                }
-                let skill: Skill = serde_json::from_value(self.library_item("skill", &job.skill)?)?;
-                let mut translated = Vec::new();
-                for (index, line) in job.body.lines().enumerate() {
-                    let text = line.trim_start_matches('#').trim();
-                    if text.is_empty() {
-                        translated.push(String::new());
-                        continue;
-                    }
-                    if STOPPED.load(Ordering::Acquire) {
-                        return Err("Translation cancelled. The draft is unchanged.".into());
-                    }
-                    let target =
-                        cl_llm::translate(job.cloud.then_some(job.model.as_str()), &skill, text)
-                            .map_err(|e| format!("Paragraph {}: {e}", index + 1))?;
-                    translated.push(format!(
-                        "{}{target}",
-                        &line[..line.len() - line.trim_start_matches('#').trim_start().len()]
-                    ));
-                }
-                if STOPPED.load(Ordering::Acquire) {
-                    return Err("Translation cancelled. The draft is unchanged.".into());
-                }
-                job.source = std::mem::replace(&mut job.body, translated.join("\n"));
+                let (bytes, problems) = self.translate(&job, live)?;
+                job.source = job.body.clone();
                 job.status = "review".into();
-                WordAction::Create(&job.body)
+                note = problems;
+                bytes
             }
         };
-        let source = if matches!(edit, Edit::Translate) {
-            None
-        } else {
-            Some(input.as_path())
-        };
-        word(&self.bin, &root, source, action, Some(&output))?;
-        if let Some(expected) = expected {
-            let changes = expected.changes(&snapshot(&read(&output)?, "word/document.xml")?);
-            if !changes.is_empty() {
-                return Err(format!(
-                    "Word save did not match your edits. Previous version retained: {}",
-                    changes.join("; ")
-                )
-                .into());
-            }
+        let format = OfficeFormat::for_job(&job)?;
+        let before = snapshot(&read(&self.path(&job)?)?, format.main)?;
+        let lost = before.losses(&snapshot(&bytes, format.main)?);
+        let deletes = matches!(plan.edit, Edit::Actions { deletes: true, .. });
+        if !lost.is_empty() && !deletes {
+            let _ = write!(
+                note,
+                "\n\nCheck the result: it no longer has {}.",
+                lost.join(", ")
+            );
         }
-        Self::refresh_findings(&mut job)?;
-        job.messages.push(message("user", &request));
+        job.messages.push(message("user", &plan.request));
         job.messages.push(message(
             "assistant",
-            "Saved a new Word version. The previous file is available with Undo.",
+            &format!(
+                "Done. Undo brings the previous version back.\n\n{}{note}",
+                plan.description
+            ),
         ));
-        self.persist_new(&job, &output, "edit")
+        self.commit(job, &bytes, "edit")
+    }
+
+    /// Run checked actions in the open editor, or without a window, and return
+    /// the saved file. Nothing is kept unless the result matches the rehearsal.
+    fn edit(&mut self, job: &Job, change: &Change<'_>, live: bool) -> Result<Vec<u8>> {
+        let ext = OfficeFormat::for_job(job)?.ext;
+        let root = self.root(job)?;
+        if live && let Some(window) = &mut self.window {
+            run(window.as_mut(), ext, change)?;
+            let data = window.request("cowork.save", json!({}))?;
+            return files::decode(data.as_str().ok_or("The editor returned no file")?);
+        }
+        let mut session = self.open_headless(job)?;
+        run(&mut session, ext, change)?;
+        let output = root.join(format!("edit-{}.{ext}", id()));
+        session.save(&output)?;
+        let bytes = read(&output)?;
+        fs::remove_file(output)?;
+        Ok(bytes)
+    }
+
+    fn translate(&mut self, job: &Job, live: bool) -> Result<(Vec<u8>, String)> {
+        #[cfg(feature = "local")]
+        if !job.cloud {
+            self.ensure_loaded("reader")?;
+        }
+        let skill: Skill = serde_json::from_value(self.library_item("skill", &job.skill)?)?;
+        let mut session = self.open_headless(job)?;
+        let items = actions::outline(&mut session, "docx")?;
+        drop(session);
+        let mut list = Vec::new();
+        let mut problems = Vec::new();
+        let todo: Vec<&Item> = items
+            .iter()
+            .filter(|i| !i.fixed() && i.text.chars().any(char::is_alphabetic))
+            .collect();
+        for (done, item) in todo.iter().enumerate() {
+            if !item.plain() {
+                problems.push(format!(
+                    "{} holds a field, picture or tracked change",
+                    item.id
+                ));
+                continue;
+            }
+            if live && let Some(window) = &mut self.window {
+                window.request("cowork.progress", json!({"done":done,"total":todo.len()}))?;
+            }
+            let cloud = job.cloud.then_some(job.model.as_str());
+            let text = item.text.trim();
+            let target = cl_llm::translate(cloud, &skill, text)
+                .or_else(|_| cl_llm::translate(cloud, &skill, text));
+            if cl_llm::cancelled() {
+                return Err(cl_llm::STOPPED.into());
+            }
+            match target {
+                Ok(text) => list.push(Action {
+                    action: "rewrite".into(),
+                    targets: vec![item.id.clone()],
+                    text: Some(text),
+                    ..Action::default()
+                }),
+                Err(e) => problems.push(format!("{}: {e}", item.id)),
+            }
+        }
+        if list.is_empty() {
+            return Err(format!("Nothing was translated. {}", problems.join("; ")).into());
+        }
+        let mut expected = items.clone();
+        // The action limit protects against runaway plans, not long documents.
+        for part in list.chunks(100) {
+            expected = actions::rehearse("docx", &expected, &[], part)?.items;
+        }
+        let bytes = self.edit(
+            job,
+            &Change {
+                actions: &list,
+                items: &items,
+                sheets: &[],
+                expected: &expected,
+                deletes: false,
+                tracked: false,
+            },
+            live,
+        )?;
+        let note = if problems.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nStill in English: {}.", problems.join("; "))
+        };
+        Ok((bytes, note))
+    }
+
+    /// Store finished bytes as the next version. The one before stays for Undo.
+    fn commit(&mut self, mut job: Job, bytes: &[u8], action: &str) -> Result<Value> {
+        let format = OfficeFormat::for_job(&job)?;
+        let package = snapshot(bytes, format.main)?;
+        job.body = if format.ext == "docx" {
+            files::keep_markers(&job.body, package.paragraphs()?)
+        } else {
+            package.outline()
+        };
+        Self::refresh_findings(&mut job)?;
+        job.previous = Some(job.revision.clone());
+        job.revision = id();
+        let path = self
+            .root(&job)?
+            .join(format!("{}.{}", job.revision, format.ext));
+        write_new(&path, bytes)?;
+        self.pending = None;
+        self.store.save(&job, &digest(bytes)?, action)?;
+        Ok(json!(job))
     }
 
     fn refresh_findings(job: &mut Job) -> Result<()> {
         if !job.source.is_empty() {
             job.findings.clear();
+            let (from, to) = (job.source.split('\n').count(), job.body.split('\n').count());
+            if from != to {
+                // Pairs no longer line up, so checking them would mislead.
+                job.findings.push(
+                    json!({"rule":"ALIGNMENT_LOST","severity":"error","paragraph":1,
+                    "expected":format!("{from} paragraphs"),"found":format!("{to} paragraphs")}),
+                );
+                return Ok(());
+            }
             for (i, (src, tgt)) in job.source.lines().zip(job.body.lines()).enumerate() {
                 if src.trim().is_empty() {
                     continue;
@@ -563,18 +670,15 @@ impl Engine {
         match cmd {
             "job_list" => {
                 return Ok(
-                    json!({"jobs":self.store.list("job")?,"templates":self.store.list("template")?,"skills":self.store.list("skill")?,"provider":cl_llm::PROVIDER,"local":cfg!(feature="local")}),
+                    json!({"jobs":self.store.list("job")?,"templates":self.store.list("template")?,"skills":self.store.list("skill")?,"provider":cl_llm::PROVIDER,"local":cfg!(feature="local"),"letterhead":self.base.join(files::LETTERHEAD).exists()}),
                 );
             }
             "job_trash" => return Ok(json!(self.store.list("trash")?)),
             "job_delete" | "job_restore" => {
                 let key = field(&data, "id")?;
-                if self.handoff.is_some() {
-                    return Err("Finish reviewing the desktop edit first.".into());
-                }
                 self.store
                     .trash(key, field(&data, "revision")?, cmd == "job_delete")?;
-                if self.pending.as_ref().is_some_and(|(id, ..)| id == key) {
+                if self.pending.as_ref().is_some_and(|p| p.job == key) {
                     self.pending = None;
                 }
                 return Ok(Value::Null);
@@ -591,6 +695,13 @@ impl Engine {
                 }
                 return Ok(json!(s));
             }
+            "letterhead_set" => {
+                return self.set_letterhead(path.ok_or("Select a Word file")?);
+            }
+            "letterhead_clear" => {
+                fs::remove_file(self.base.join(files::LETTERHEAD))?;
+                return Ok(Value::Null);
+            }
             "job_create" => return self.create(&data, None),
             "document_add" => {
                 return self.create(&data, Some(path.ok_or("Select an Office file")?));
@@ -606,7 +717,8 @@ impl Engine {
             "model_verify" => {
                 let role = field(&data, "role")?;
                 #[cfg(feature = "local")]
-                if role == "reader" {
+                if matches!(role, "reader" | "doer") {
+                    cl_llm::begin();
                     self.active_model = None;
                     self.ensure_loaded(role)?;
                     return Ok(json!("Ready"));
@@ -619,35 +731,14 @@ impl Engine {
         }
         let mut job = self.store.job(field(&data, "id")?)?;
         let format = OfficeFormat::for_job(&job)?;
-        if format.ext != "docx"
-            && !matches!(cmd, "job_get" | "native_decide" | "run_undo" | "job_export")
-        {
-            return Err(format!("Open in {} to edit this file.", format.editor).into());
-        }
         match cmd {
-            "native_decide" => self.accept_native(job, &data),
             "job_get" => Ok(json!(job)),
-            "manual_get" => {
-                if data["revision"] != job.revision {
-                    return Err("Draft changed. Reopen the latest version.".into());
-                }
-                Ok(json!(
-                    snapshot(&read(&self.path(&job)?)?, "word/document.xml")?.paragraphs()?
-                ))
-            }
-            "manual_edit" => {
-                if data["revision"] != job.revision {
-                    return Err("Draft changed. Reopen the latest version.".into());
-                }
-                let lines: Vec<String> = serde_json::from_value(data["lines"].clone())?;
-                self.pending = Some((
-                    job.id.clone(),
-                    job.revision.clone(),
-                    "Edited document manually".into(),
-                    Edit::Manual(lines),
-                ));
-                self.apply(job, true)
-            }
+            "document_bytes" => Ok(json!({
+                "name":job.document,"revision":job.revision,
+                "data":files::encode(&read(&self.path(&job)?)?)
+            })),
+            "document_sync" => self.sync(job, &data),
+            "job_save" => self.save_file(job, path, data["allow"] == true),
             "job_settings" => {
                 let skill = field(&data, "skill")?;
                 self.library_item("skill", skill)?;
@@ -675,17 +766,29 @@ impl Engine {
             }
             "preview_get" => {
                 let page = data["page"].as_u64().unwrap_or(1).clamp(1, 9999) as u32;
-                let png = word(
-                    &self.bin,
-                    &self.root(&job)?,
-                    Some(&self.path(&job)?),
-                    WordAction::Preview(page),
-                    None,
-                )?;
+                let (root, file) = (self.root(&job)?, self.path(&job)?);
+                let png = match format.ext {
+                    "docx" => {
+                        let action = WordAction::Preview(page);
+                        word(&self.bin, &root, Some(&file), action, None)?
+                    }
+                    "pptx" => slide_image(&self.bin, &root, &file, page)?,
+                    _ => return Err("No picture preview for workbooks.".into()),
+                };
                 Ok(json!(format!("data:image/png;base64,{png}")))
             }
-            "chat_send" => self.plan(&job, field(&data, "text")?),
-            "chat_decide" => self.apply(job, data["allow"] == true),
+            "chat_send" => self.chat(job, field(&data, "text")?),
+            "chat_decide" => {
+                let request = self.pending.as_ref().map(|p| p.request.clone());
+                let done = self.apply(job.clone(), data["allow"] == true, data["live"] == true);
+                if let (Err(e), Some(request)) = (&done, request) {
+                    // The failure stays in the conversation, not only on screen.
+                    job.messages.push(message("user", &request));
+                    job.messages.push(message("notice", &e.to_string()));
+                    self.store.save(&job, "", "edit_failed")?;
+                }
+                done
+            }
             "run_undo" => {
                 let (mut old, hash) = self
                     .store
@@ -694,6 +797,12 @@ impl Engine {
                 old.cloud = job.cloud;
                 old.model = job.model;
                 old.skill = job.skill;
+                old.origin = job.origin;
+                old.origin_hash = job.origin_hash;
+                old.saved = job.saved;
+                old.messages = job.messages;
+                old.messages
+                    .push(message("notice", "Undid the last change."));
                 self.pending = None;
                 self.store.save(&old, &hash, "undo")?;
                 Ok(json!(old))
@@ -719,50 +828,36 @@ impl Engine {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires the pinned WordCraft CLI in CL_TEST_CRAFT"]
-    fn manual_save_targets_repeated_text_and_preserves_import() -> Result<()> {
-        let bin = std::env::var_os("CL_TEST_CRAFT").ok_or("Set CL_TEST_CRAFT")?;
-        let base = std::env::temp_dir().join(id());
-        let mut engine = Engine::open(&base, Path::new(&bin))?;
-        let template = engine.call(
-            "template_create",
-            json!({"title":"Repeat","body":"{{name}}\n{{name}}\nFinal line"}),
-            None,
-        )?;
-        let draft = engine.call(
-            "job_create",
-            json!({"title":"First","template":template["id"],"values":{"name":"Example"}}),
-            None,
-        )?;
-        let path = base.join("Example.docx");
-        engine.call("job_export", json!({"id":draft["id"]}), Some(&path))?;
-        let original = read(&path)?;
-        let job = engine.call("document_add", json!({"title":"Copy"}), Some(&path))?;
-        let change = json!({"id":job["id"],"revision":job["revision"],"lines":["Example","Second","Final line\nNew clause"]});
-        let updated = engine.call("manual_edit", change.clone(), None)?;
-        assert_eq!(updated["body"], "Example\nSecond\nFinal line\nNew clause");
-        assert!(engine.call("manual_edit", change, None).is_err());
-        let restored = engine.call("run_undo", json!({"id":job["id"]}), None)?;
-        assert_eq!(restored["revision"], job["revision"]);
-        assert_eq!(read(&path)?, original);
-        Ok(())
-    }
-    #[test]
-    fn preserves_reference_suffix_and_unrelated_text() {
-        let body = "Reference: DXB-2026-014\nAirport DXB\nDraft DXB-2026-014";
-        let (old, new) = reference(body, "the rerence number ro DXB", "SSE")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            body.replace(&old, &new),
-            "Reference: SSE-2026-014\nAirport DXB\nDraft SSE-2026-014"
-        );
-        assert!(reference(body, "reference number from D", "SSE").is_err());
-        assert!(reference(&format!("{body}\nReference: ABC-99"), "reference", "SSE").is_err());
-    }
+/// Actions ready to run, with the file they were checked against.
+struct Change<'a> {
+    actions: &'a [Action],
+    items: &'a [Item],
+    sheets: &'a [String],
+    expected: &'a [Item],
+    deletes: bool,
+    tracked: bool,
 }
+
+fn run(surface: &mut dyn Surface, ext: &str, change: &Change<'_>) -> Result<()> {
+    if actions::outline(surface, ext)? != change.items {
+        return Err("The document changed after this plan was made. Ask again.".into());
+    }
+    actions::apply(
+        surface,
+        ext,
+        change.items,
+        change.sheets,
+        change.actions,
+        change.tracked,
+        &cl_llm::cancelled,
+    )?;
+    if !change.tracked && ext == "docx" {
+        actions::arabic_layout(surface, change.items)?;
+    }
+    let actual = actions::outline(surface, ext)?;
+    let rows = change.deletes && ext == "xlsx";
+    actions::verify(ext, change.items, change.expected, &actual, rows)
+}
+
+#[cfg(test)]
+mod tests;

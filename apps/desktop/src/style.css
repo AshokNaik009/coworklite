@@ -602,14 +602,55 @@ footer {
 }
 .canvas {
   flex: 1;
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
   background: #eaecea;
-  padding: 26px 5%;
 }
-.doc {
-  display: block;
-  box-shadow: 0 2px 9px #0001;
-  background: white;
-  margin: 0 auto;
+.canvas > .review {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+}
+.editorFrame,
+.editorFrame iframe,
+.editorState {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+.editorState {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  background: var(--canvas, #eaecea);
+}
+.saveState {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.working,
+.notice {
+  margin: 14px 0;
+  color: var(--muted);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.working {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.notice {
+  border-inline-start: 3px solid var(--line);
+  padding-inline-start: 12px;
+  white-space: pre-wrap;
 }
 footer {
   height: 42px;

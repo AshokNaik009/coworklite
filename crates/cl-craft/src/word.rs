@@ -1,19 +1,13 @@
-use crate::{EDITORS, Result, session};
+use crate::{Headless, Result, Surface};
 use serde_json::{Value, json};
 use std::path::Path;
 
 pub enum WordAction<'a> {
+    /// Write a new draft. With a source file, keep that file's page setup,
+    /// headers, footers and logos and replace only its body.
     Create(&'a str),
-    Replace(&'a str, &'a str),
-    Manual(&'a [String], &'a [String]),
-    Headings(Vec<String>, u8),
-    Rewrite(&'a str, &'a str),
     Preview(u32),
     Copy,
-}
-
-fn execute(command: &str, params: Value) -> (&'static str, Value) {
-    ("execute", json!({"command":command,"params":params}))
 }
 
 pub fn word(
@@ -23,119 +17,82 @@ pub fn word(
     action: WordAction<'_>,
     dest: Option<&Path>,
 ) -> Result<String> {
-    let editor = EDITORS
-        .iter()
-        .find(|e| e.name == "wordcraft")
-        .ok_or("Missing editor")?;
-    let mut calls = Vec::new();
-    if let Some(input) = source {
-        if !input.canonicalize()?.starts_with(root) {
-            return Err("Invalid working file".into());
-        }
-        calls.push(("open_document", json!({"path":input})));
-    }
+    let mut editor = match source {
+        Some(input) => Headless::open("wordcraft", bin, root, input)?,
+        None => Headless::start("wordcraft", bin, root)?,
+    };
     match action {
-        WordAction::Create(body) => {
-            let lines: Vec<_> = body
-                .lines()
-                .map(|s| s.trim_start_matches('#').trim_start())
-                .collect();
-            calls.push((
-                "type_text",
-                json!({"text":lines.join("\n"),"paragraphs":true}),
-            ));
-            let mut headings = 0;
-            for line in body
-                .lines()
-                .filter(|s| s.starts_with("# ") || s.starts_with("## "))
-            {
-                headings += 1;
-                if headings > 100 {
-                    return Err("Too many headings".into());
-                }
-                calls.push((
-                    "select_text",
-                    json!({"text":line.trim_start_matches('#').trim()}),
-                ));
-                let size = if line.starts_with("# ") { 20 } else { 14 };
-                calls.push(execute(
-                    "format.set",
-                    json!({"props":{"bold":true,"size":size,"color":"195B50"}}),
-                ));
-            }
-            if body.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)) {
-                calls.push(execute("select.all", json!({})));
-                calls.push(execute("para.rtl", json!({})));
-            }
+        WordAction::Create(body) => create(&mut editor, body, source.is_some())?,
+        WordAction::Preview(page) => {
+            let image = editor.request("ui.render", json!({"page":page,"scale":1.5}))?;
+            return image
+                .as_str()
+                .map(String::from)
+                .ok_or_else(|| "Preview unavailable".into());
         }
-        WordAction::Manual(before, after) => {
-            // Edit from the bottom so inserted paragraphs cannot shift pending ranges.
-            for (block, (old, new)) in before.iter().zip(after).enumerate().rev() {
-                if old == new {
-                    continue;
-                }
-                let start = old
-                    .chars()
-                    .zip(new.chars())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(c, _)| c.len_utf8())
-                    .sum::<usize>();
-                let suffix = old[start..]
-                    .chars()
-                    .rev()
-                    .zip(new[start..].chars().rev())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(c, _)| c.len_utf8())
-                    .sum::<usize>();
-                let replacement = &new[start..new.len() - suffix];
-                calls.push(execute(
-                    "select.range",
-                    json!({
-                        "anchor":{"block":block,"off":start},
-                        "focus":{"block":block,"off":old.len()-suffix}
-                    }),
-                ));
-                if replacement.is_empty() {
-                    calls.push(execute("text.delete", json!({})));
-                } else {
-                    calls.push(("type_text", json!({"text":replacement,"paragraphs":true})));
-                }
-            }
-        }
-        WordAction::Replace(find, replace) => calls.push(execute(
-            "edit.replaceAll",
-            json!({"text":find,"with":replace,"special":false,"matchCase":true}),
-        )),
-        WordAction::Headings(lines, size) => {
-            for line in lines {
-                calls.push(("select_text", json!({"text":line})));
-                calls.push(execute(
-                    "format.set",
-                    json!({"props":{"bold":true,"size":size}}),
-                ));
-            }
-        }
-        WordAction::Rewrite(find, text) => {
-            calls.push(execute("review.trackChanges", json!({"value":true})));
-            calls.push(("select_text", json!({"text":find})));
-            calls.push(execute("text.insert", json!({"text":text})));
-        }
-        WordAction::Preview(page) => calls.push(("render_page", json!({"page":page,"scale":1.5}))),
         WordAction::Copy => {}
     }
-    if let Some(path) = dest {
-        if path.parent() != Some(root) || path.try_exists()? {
-            return Err("Choose a new output file".into());
-        }
-        calls.push(("save_document", json!({"path":path})));
+    let path = dest.ok_or("Missing output file")?;
+    if path.parent() != Some(root) {
+        return Err("Choose a new output file".into());
     }
-    let responses = session(editor, bin, root, &calls)?;
-    if dest.is_none() {
-        return responses
-            .last()
-            .and_then(|v| v["content"][0]["data"].as_str())
-            .map(String::from)
-            .ok_or_else(|| "Preview unavailable".into());
-    }
+    editor.save(path)?;
     Ok(String::new())
+}
+
+fn create(editor: &mut Headless, body: &str, letterhead: bool) -> Result<()> {
+    editor.exec("tools.autocorrect", json!({"enabled":false}))?;
+    if letterhead {
+        editor.exec("select.all", json!({}))?;
+        editor.exec("text.delete", json!({}))?;
+        editor.exec("para.normal", json!({}))?;
+    }
+    let plain: Vec<_> = body
+        .lines()
+        .map(|s| s.trim_start_matches('#').trim_start())
+        .collect();
+    editor.exec(
+        "text.insert",
+        json!({"text":plain.join("\n"),"paragraphs":true}),
+    )?;
+    let headings: Vec<_> = body
+        .lines()
+        .enumerate()
+        .filter(|(_, s)| s.starts_with("# ") || s.starts_with("## "))
+        .collect();
+    if headings.len() > 100 {
+        return Err("Too many headings".into());
+    }
+    for (block, line) in headings {
+        let (style, size) = if line.starts_with("# ") {
+            ("para.heading1", 20)
+        } else {
+            ("para.heading2", 14)
+        };
+        editor.exec(
+            "select.range",
+            json!({"anchor":{"block":block,"off":0},"focus":{"block":block,"off":plain[block].len()}}),
+        )?;
+        // A real heading style, so Word's navigation and the assistant see it.
+        editor.exec(style, json!({}))?;
+        editor.exec(
+            "format.set",
+            json!({"props":{"bold":true,"size":size,"color":"195B50"}}),
+        )?;
+    }
+    if body.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)) {
+        editor.exec("select.all", json!({}))?;
+        editor.exec("para.rtl", json!({}))?;
+    }
+    Ok(())
+}
+
+/// Picture of one slide, counted from 1.
+pub fn slide_image(bin: &Path, root: &Path, file: &Path, slide: u32) -> Result<String> {
+    let mut editor = Headless::open("deckcraft", bin, root, file)?;
+    let image: Value = editor.request("ui.render", json!({"slide":slide.saturating_sub(1)}))?;
+    image
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| "Preview unavailable".into())
 }

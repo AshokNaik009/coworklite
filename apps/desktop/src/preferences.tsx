@@ -86,9 +86,9 @@ export function usePreferences(open: boolean, local: boolean) {
       <h3>Local models</h3>
       <p>
         {local
-          ? "Verify the Reader to load it for offline translation."
+          ? "The Doer plans edits and answers questions. The Reader translates. Both run on this computer."
           : "Downloads available. This build has no inference engine."}{" "}
-        Doer planning and scan reading are not connected yet.
+        Scan reading and the 27B Doer are not connected yet.
       </p>
       {models.map(({ role, size, state, downloaded }) => {
         const installed = state === "Downloaded";

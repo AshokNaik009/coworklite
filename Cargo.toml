@@ -15,6 +15,7 @@ toml = "=0.9.8"
 rusqlite_migration = "=2.9.0"
 uuid = { version = "=1.30.0", features = ["v7"] }
 regex = "=1.13.2"
+base64 = "=0.22.1"
 rust_decimal = "=1.43.0"
 strsim = "=0.11.1"
 reqwest = { version = "=0.13.5", features = ["blocking", "json"] }
@@ -23,7 +24,15 @@ minisign-verify = "=0.3.2"
 pdfium-render = "=0.9.8"
 llama-cpp-4 = { version = "=0.13.0", default-features = false, features = ["mtmd"] }
 monty-pool = "=1.7.0"
-serde_json = "=1.0.157"
+# Key order matters: a grammar makes the model write fields in schema order.
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 sha2 = "=0.11.3"
 roxmltree = "=0.21.2"
 zip = { version = "=9.8.2", default-features = false, features = ["deflate"] }
+
+# Model files are several gigabytes: hash them at full speed in dev builds too.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.cl-models]
+opt-level = 3

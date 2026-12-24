@@ -42,24 +42,24 @@ export function Guide({ local, arabic, settings, practice }: Props) {
             <p className="runtime">
               {local
                 ? t(
-                    "This build can run the Reader.",
-                    "يدعم الإصدار تشغيل القارئ.",
+                    "This build runs the assistant and translation on this computer.",
+                    "يشغّل هذا الإصدار المساعد والترجمة على هذا الجهاز.",
                   )
                 : t(
-                    "Downloads only. To run the Reader, launch the local build:",
+                    "This build only downloads models. To run them, start the standard build:",
                     "التنزيل فقط. لتشغيل القارئ استخدم:",
                   )}
             </p>
             {!local && (
               <code dir="ltr">
-                npm --prefix apps/desktop run desktop -- --features local
+                npm --prefix apps/desktop run desktop
               </code>
             )}
             <ol>
               <li>
                 {t(
-                  "Open Settings → Local models. Start with Reader (Gemma 4 E4B, 4.22 GB). You don’t need the other downloads for text translation.",
-                  "افتح الإعدادات ← النماذج المحلية. ابدأ بالقارئ Gemma 4 E4B بحجم 4.22 غيغابايت. لا تحتاج إلى بقية النماذج لترجمة النصوص.",
+                  "Open Settings → Local models. Get the Doer (Qwen3.5 9B) for the assistant and the Reader (Gemma 4 E4B, 4.22 GB) for translation.",
+                  "افتح الإعدادات ← النماذج المحلية. نزّل Qwen3.5 9B للمساعد وGemma 4 E4B للترجمة.",
                 )}
               </li>
               <li>
@@ -70,7 +70,7 @@ export function Guide({ local, arabic, settings, practice }: Props) {
               </li>
               <li>
                 {t(
-                  "Click Verify. Downloaded means the size matches; Verified checks the file hash. Ready means the Reader loaded and passed its startup check, not that its translation is accurate.",
+                  "Click Verify. Downloaded means the size matches; Verified checks the file hash. Ready means the model loaded and passed its startup check, not that its work is accurate.",
                   "اختر التحقق. اكتمال التنزيل يعني مطابقة الحجم والتحقق يعني مطابقة البصمة. الجاهزية تعني نجاح التشغيل لا دقة الترجمة.",
                 )}
               </li>
@@ -81,12 +81,12 @@ export function Guide({ local, arabic, settings, practice }: Props) {
             </button>
             <details>
               <summary>
-                {t("Do I need Vision or Doer?", "هل أحتاج إلى النماذج الأخرى؟")}
+                {t("Do I need Vision or the 27B model?", "هل أحتاج إلى النماذج الأخرى؟")}
               </summary>
               <p>
                 {t(
-                  "Not yet. Vision is a companion for scans. Qwen 9B and 27B are intended for planning. You can download them, but neither OCR nor open-ended AI planning is connected in this build.",
-                  "ليس الآن. نموذج الرؤية للمسح الضوئي ونماذج Qwen للتخطيط. يمكن تنزيلها، لكن استخراج النصوص والتخطيط غير متصلين بعد.",
+                  "No. Vision is a companion for scans and the 27B Doer is for larger computers. Neither is connected in this build.",
+                  "لا. نموذج الرؤية للمسح الضوئي ونموذج 27B للأجهزة الأكبر، وكلاهما غير متصل بعد.",
                 )}
               </p>
             </details>
@@ -97,13 +97,13 @@ export function Guide({ local, arabic, settings, practice }: Props) {
             </h2>
             <p>
               {t(
-                "Create the sample Word draft. Name the exact text or field and its replacement. Try these one at a time:",
-                "أنشئ مسودة وورد من المثال. حدد النص أو الحقل والقيمة البديلة. جرّب كل أمر على حدة:",
+                "Open a Word, Excel or PowerPoint file and ask in your own words. Try these on the sample draft:",
+                "افتح ملف وورد أو إكسل أو باوربوينت واطلب ما تريد بكلماتك. جرّب على المسودة:",
               )}
             </p>
             {[
               "Change the rent to AED 6,000",
-              "Change the reference number from DXB to SSE",
+              "Add a clause after the rent about late payment",
               "Make all headings bold and 14 point",
             ].map((s) => (
               <code dir="ltr" key={s}>
@@ -125,14 +125,14 @@ export function Guide({ local, arabic, settings, practice }: Props) {
             <h2>{t("03 / Translate and check", "٣ / ترجم وراجع")}</h2>
             <p>
               {t(
-                "Use a template draft, not an imported file. Pick a relevant Skill, leave cloud off, then choose Translate to Arabic. In Review, compare names, amounts, dates and references against the source.",
-                "استخدم مسودة قالب لا ملفاً مستورداً. اختر المهارة المناسبة وعطّل السحابة ثم اختر الترجمة إلى العربية. راجع الأسماء والمبالغ والتواريخ والمراجع مع المصدر.",
+                "Open the Word file, pick a Skill and choose Translate to Arabic. Tables, pictures, headers and footers stay in place, and headers and footers are not translated. In Review, compare names, amounts, dates and references against the source.",
+                "افتح ملف وورد واختر المهارة ثم الترجمة إلى العربية. تبقى الجداول والصور والترويسة والتذييل في مكانها ولا تترجم الترويسة والتذييل. راجع الأسماء والمبالغ والتواريخ والمراجع مع المصدر.",
               )}
             </p>
             <p>
               {t(
-                "Use WordCraft for layout, GridCraft for spreadsheets and DeckCraft for slides. Save, quit the editor, then review the new version. Only a sworn translator can approve delivery.",
-                "استخدم WordCraft للتنسيق وGridCraft للجداول وDeckCraft للشرائح. احفظ وأغلق المحرر وراجع النسخة. يعتمد التسليم مترجم محلف فقط.",
+                "Type straight into the document at any time. Save writes to your own file and first keeps a backup beside it. Set your office letterhead in Templates to use its header, footer and logo in new drafts. Only a sworn translator can approve delivery.",
+                "يمكنك الكتابة في المستند مباشرة. يحفظ زر الحفظ في ملفك بعد الاحتفاظ بنسخة احتياطية بجانبه. عيّن ترويسة مكتبك من القوالب لاستخدامها في المسودات الجديدة. يعتمد التسليم مترجم محلف فقط.",
               )}
             </p>
           </article>

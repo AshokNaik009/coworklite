@@ -6,7 +6,7 @@
   "build": { "frontendDist": "../dist" },
   "app": {
     "windows": [{ "title": "Cowork Lite", "width": 1390, "height": 880, "minWidth": 950, "minHeight": 640 }],
-    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'" }
+    "security": { "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; frame-src 'self'; base-uri 'none'" }
   },
   "bundle": { "active": true, "targets": ["app"], "resources": ["craft/"], "icon": ["icons/icon.png"] }
 }

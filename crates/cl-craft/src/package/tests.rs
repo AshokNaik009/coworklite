@@ -72,3 +72,49 @@ fn rejects_remote_targets_and_active_content_before_open() {
         assert!(snapshot(&archive(&[(main, "<presentation/>"), entry]), main).is_err());
     }
 }
+
+#[test]
+fn keeps_links_without_opening_them_and_reports_a_lost_one() {
+    let main = "word/document.xml";
+    let body = (
+        main,
+        "<document><body><p><t>Write to us</t></p></body></document>",
+    );
+    let rels = |kind: &str, target: &str| {
+        format!(
+            r#"<Relationships><Relationship Id="r1" TargetMode="External" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/></Relationships>"#
+        )
+    };
+    let path = "word/_rels/document.xml.rels";
+    let mail = rels("hyperlink", "mailto:office@example.invalid");
+    let before = snapshot(&archive(&[body, (path, &mail)]), main).unwrap();
+    assert_eq!(before.links, ["mailto:office@example.invalid"]);
+    let after = snapshot(&archive(&[body]), main).unwrap();
+    assert_eq!(before.losses(&after), ["1 links"]);
+    assert_eq!(before.changes(&after), ["links changed (1 -> 0)"]);
+    assert!(after.losses(&before).is_empty());
+    for kind in ["image", "oleObject", "externalLinkPath"] {
+        let remote = rels(kind, "https://example.invalid/a.png");
+        assert!(snapshot(&archive(&[body, (path, &remote)]), main).is_err());
+    }
+}
+
+#[test]
+fn shared_formulas_equal_their_expanded_form() {
+    let main = "xl/workbook.xml";
+    let sheet = "xl/worksheets/sheet1.xml";
+    let book = |cells: &str| {
+        let data = format!("<worksheet>{cells}</worksheet>");
+        snapshot(&archive(&[(main, "<workbook/>"), (sheet, &data)]), main).unwrap()
+    };
+    let shared = book(
+        r#"<c r="C2"><f t="shared" ref="C2:C3" si="0">B2*$D$1+SUM(A$1:A2)</f></c><c r="C3"><f t="shared" si="0"/></c>"#,
+    );
+    let plain =
+        book(r#"<c r="C2"><f>B2*$D$1+SUM(A$1:A2)</f></c><c r="C3"><f>B3*$D$1+SUM(A$1:A3)</f></c>"#);
+    assert!(shared.changes(&plain).is_empty());
+    assert_eq!(
+        shift_formula(r#"IF('Q1 A1'!Z9="A1",LOG10(A1),Rates!B2)"#, 1, 1),
+        r#"IF('Q1 A1'!AA10="A1",LOG10(B2),Rates!C3)"#
+    );
+}

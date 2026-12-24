@@ -27,19 +27,17 @@ fn main() {
         assert!(status.success(), "Cannot build dictation helper");
     }
     for editor in ["wordcraft", "gridcraft", "deckcraft"] {
-        for (suffix, key) in [("-cli", "SHA"), ("", "DESKTOP_SHA")] {
-            let exe = folder.join(format!("{editor}{suffix}{}", std::env::consts::EXE_SUFFIX));
-            println!("cargo:rerun-if-changed={}", exe.display());
-            let hash = std::fs::read(&exe)
-                .map(|data| {
-                    Sha256::digest(data)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                })
-                .unwrap_or_default();
-            println!("cargo:rustc-env=CL_{editor}_{key}={hash}");
-        }
+        let exe = folder.join(format!("{editor}-cli{}", std::env::consts::EXE_SUFFIX));
+        println!("cargo:rerun-if-changed={}", exe.display());
+        let hash = std::fs::read(&exe)
+            .map(|data| {
+                Sha256::digest(data)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        println!("cargo:rustc-env=CL_{editor}_SHA={hash}");
     }
     tauri_build::build()
 }

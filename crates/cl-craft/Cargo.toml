@@ -9,4 +9,5 @@ serde_json.workspace = true
 sha2.workspace = true
 zip.workspace = true
 roxmltree.workspace = true
+serde.workspace = true
 cl-types = { path = "../cl-types" }

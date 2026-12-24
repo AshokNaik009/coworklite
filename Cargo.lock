@@ -271,6 +271,12 @@ checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
 
 [[package]]
 name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -604,8 +610,12 @@ dependencies = [
 name = "cl-app"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "cl-core",
  "cl-models",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-web-kit",
  "rfd",
  "serde_json",
  "sha2",
@@ -637,6 +647,7 @@ dependencies = [
 name = "cl-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cl-check",
  "cl-craft",
  "cl-llm",
@@ -658,6 +669,7 @@ version = "0.1.0"
 dependencies = [
  "cl-types",
  "roxmltree",
+ "serde",
  "serde_json",
  "sha2",
  "zip",
@@ -3845,6 +3857,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

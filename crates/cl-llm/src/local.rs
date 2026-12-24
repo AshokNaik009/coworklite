@@ -36,17 +36,13 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 // Metal must outlive both the model and the inference thread.
 pub fn shutdown() {
     EXITING.store(true, Ordering::Release);
-    cancel();
+    crate::cancel();
     if let Some(worker) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         drop(worker.tx);
         if worker.thread.join().is_err() {
             eprintln!("Model worker exited unexpectedly");
         }
     }
-}
-static STOP: AtomicBool = AtomicBool::new(false);
-pub fn cancel() {
-    STOP.store(true, Ordering::Release);
 }
 
 fn infer(
@@ -78,7 +74,10 @@ fn infer(
         16384
     };
     if tokens.is_empty() || tokens.len() + limit as usize > size as usize {
-        return Err("PromptTooLong".into());
+        return Err(
+            "This request and document are too long for the local model. Ask about a smaller part."
+                .into(),
+        );
     }
     let ctx_params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(size))
@@ -86,8 +85,8 @@ fn infer(
     let mut ctx = model.new_context(backend, ctx_params)?;
     let mut batch = LlamaBatch::new(512, 1);
     for (chunk, items) in tokens.chunks(512).enumerate() {
-        if STOP.load(Ordering::Acquire) {
-            return Err("Cancelled".into());
+        if crate::cancelled() {
+            return Err(crate::STOPPED.into());
         }
         batch.clear();
         for (i, token) in items.iter().enumerate() {
@@ -113,17 +112,24 @@ fn infer(
     let sampler = LlamaSampler::chain_simple(samplers);
     let mut bytes = Vec::new();
     for i in 0..limit {
-        if STOP.load(Ordering::Acquire) {
-            return Err("Cancelled".into());
+        if crate::cancelled() {
+            return Err(crate::STOPPED.into());
         }
         let token = sampler.try_sample(&ctx, batch.n_tokens() - 1)?;
         if model.is_eog_token(token) {
-            let parsed = applied.parse(&String::from_utf8(bytes)?, false)?;
-            let answer: Value = serde_json::from_str(&parsed)?;
-            return answer["content"]
-                .as_str()
-                .map(String::from)
-                .ok_or_else(|| "Missing generated answer".into());
+            let text = String::from_utf8(bytes)?;
+            if let Ok(parsed) = applied.parse(&text, false) {
+                let answer: Value = serde_json::from_str(&parsed)?;
+                if let Some(content) = answer["content"].as_str() {
+                    return Ok(content.into());
+                }
+            }
+            // Qwen's empty thinking block can defeat the template's own parser.
+            // The grammar still guarantees JSON after it, so check for that.
+            let content = text.rsplit("</think>").next().unwrap_or_default().trim();
+            serde_json::from_str::<Value>(content)
+                .map_err(|_| "The model gave no usable answer")?;
+            return Ok(content.into());
         }
         bytes.extend(model.token_to_raw_bytes(token, Special::Tokenize)?);
         batch.clear();
@@ -202,7 +208,6 @@ fn send(
         }
     });
     let (reply, rx) = mpsc::channel();
-    STOP.store(false, Ordering::Release);
     handle
         .tx
         .send(Request {
