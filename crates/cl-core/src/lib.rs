@@ -1,0 +1,482 @@
+mod library;
+
+use cl_craft::{WordAction, package::snapshot, word};
+use cl_store::Store;
+use cl_types::{Job, Message, Result, Skill, Template};
+use library::field;
+use regex::Regex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub struct Engine {
+    store: Store,
+    base: PathBuf,
+    bin: PathBuf,
+    pending: Option<(String, String, String, Edit)>,
+}
+
+enum Edit {
+    Replace(String, String),
+    Format(Vec<String>, u8),
+    Rewrite(String, String),
+    Translate,
+}
+
+fn id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+fn digest(bytes: &[u8]) -> Result<String> {
+    let mut s = String::new();
+    for byte in Sha256::digest(bytes) {
+        write!(s, "{byte:02x}")?;
+    }
+    Ok(s)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err("Links are not supported.".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(128 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 128 * 1024 * 1024 {
+        return Err("File exceeds 128 MiB.".into());
+    }
+    Ok(bytes)
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = File::create_new(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn message(role: &str, text: &str) -> Message {
+    Message {
+        role: role.into(),
+        text: text.into(),
+    }
+}
+
+impl Engine {
+    pub fn check_editors(bin: &Path, expected: [(&str, &str); 3]) -> Result<()> {
+        for (name, hash) in expected {
+            let path = bin.join(format!("{name}-cli{}", std::env::consts::EXE_SUFFIX));
+            if hash.is_empty() || digest(&read(&path)?)? != hash {
+                return Err(format!(
+                    "Missing or changed {name} executable. Rebuild with trusted Craft binaries."
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+    pub fn open(base: &Path, bin: &Path) -> Result<Self> {
+        fs::create_dir_all(base)?;
+        let base = base.canonicalize()?;
+        let store = Store::open(&base.join("office.sqlite"))?;
+        let (templates, skill) = library::defaults()?;
+        if store.list("template")?.is_empty() {
+            for t in templates {
+                store.add("template", &t.id, json!(t))?;
+            }
+        }
+        if store.list("skill")?.is_empty() {
+            store.add("skill", &skill.id, json!(skill))?;
+        }
+        Ok(Self {
+            store,
+            base,
+            bin: bin.canonicalize()?,
+            pending: None,
+        })
+    }
+
+    fn root(&self, job: &Job) -> Result<PathBuf> {
+        let dir = self.base.join(&job.id);
+        if dir.canonicalize()? != dir {
+            return Err("Invalid job folder".into());
+        }
+        Ok(dir)
+    }
+
+    fn path(&self, job: &Job) -> Result<PathBuf> {
+        let path = self.root(job)?.join(format!("{}.docx", job.revision));
+        if path.canonicalize()? != path {
+            return Err("Invalid document path".into());
+        }
+        let (_, hash) = self.store.version(&job.id, &job.revision)?;
+        if digest(&read(&path)?)? != hash {
+            return Err("File changed outside the app. Import a fresh copy.".into());
+        }
+        Ok(path)
+    }
+
+    fn library_item(&self, kind: &str, id: &str) -> Result<Value> {
+        self.store
+            .list(kind)?
+            .into_iter()
+            .find(|item| item["id"] == id)
+            .ok_or_else(|| "Library item not found".into())
+    }
+
+    fn persist_new(&mut self, job: &Job, output: &Path, action: &str) -> Result<Value> {
+        let bytes = read(output)?;
+        let after = snapshot(&bytes, "word/document.xml")?;
+        let plain = |s: &str| {
+            s.lines()
+                .map(|line| line.trim_start_matches('#').trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if plain(&after.paragraphs()?.join("\n")) != plain(&job.body) {
+            return Err(
+                "Saved text differs from the requested draft. The prior file is unchanged.".into(),
+            );
+        }
+        self.store.save(job, &digest(&bytes)?, action)?;
+        Ok(json!(job))
+    }
+
+    fn create(&mut self, data: &Value, source: Option<&Path>) -> Result<Value> {
+        let mut job = Job {
+            id: id(),
+            title: field(data, "title")?.into(),
+            client: data["client"].as_str().unwrap_or_default().trim().into(),
+            document: String::new(),
+            body: String::new(),
+            status: "intake".into(),
+            revision: id(),
+            previous: None,
+            skill: "uae-lease-clause".into(),
+            cloud: false,
+            model: String::new(),
+            source: String::new(),
+            findings: vec![],
+            messages: vec![],
+        };
+        if job.title.chars().count() > 100 || job.client.chars().count() > 100 {
+            return Err("Use shorter job and client names.".into());
+        }
+        job.document = format!("{}.docx", job.title);
+        let root = self.base.join(&job.id);
+        fs::create_dir(&root)?;
+        let out = root.join(format!("{}.docx", job.revision));
+        if let Some(source) = source {
+            let bytes = read(source)?;
+            let intake = root.join("intake.docx");
+            write_new(&intake, &bytes)?;
+            write_new(&root.join("intake.sha256"), digest(&bytes)?.as_bytes())?;
+            let before = snapshot(&bytes, "word/document.xml")?;
+            job.body = before.paragraphs()?.join("\n");
+            let copy = root.join("working.docx");
+            write_new(&copy, &bytes)?;
+            word(&self.bin, &root, Some(&copy), WordAction::Copy, Some(&out))?;
+            let changes = before.changes(&snapshot(&read(&out)?, "word/document.xml")?);
+            if !changes.is_empty() {
+                return Err(format!("CONTENT_LOSS: {}", changes.join("; ")).into());
+            }
+        } else {
+            let template: Template =
+                serde_json::from_value(self.library_item("template", field(data, "template")?)?)?;
+            job.body = library::fill(&template, &data["values"])?;
+            word(
+                &self.bin,
+                &root,
+                None,
+                WordAction::Create(&job.body),
+                Some(&out),
+            )?;
+        }
+        self.persist_new(&job, &out, "job_create")
+    }
+
+    fn plan(&mut self, job: &Job, request: &str) -> Result<Value> {
+        self.pending = None;
+        let lower = request.to_lowercase();
+        let replace = Regex::new(
+            r#"(?i)^(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+?)(?:\s+everywhere)?$"#,
+        )?;
+        let (edit, description) = if lower.starts_with("translate") || lower.starts_with("ترجم")
+        {
+            if !job.source.is_empty() {
+                return Err(
+                    "This draft has already been translated. Undo to the English version first."
+                        .into(),
+                );
+            }
+            if self.root(job)?.join("intake.docx").exists() {
+                return Err("Only template drafts support translation in this build. Imported Word parts must be preserved.".into());
+            }
+            if !job.cloud {
+                return Err(
+                    "Translation needs an enabled provider for this job. No text has been sent."
+                        .into(),
+                );
+            }
+            (
+                Edit::Translate,
+                format!(
+                    "Translate {} paragraphs to Arabic with {}. The English version will be retained.",
+                    job.body.lines().filter(|l| !l.is_empty()).count(),
+                    cl_llm::PROVIDER
+                ),
+            )
+        } else if let Some(m) = replace.captures(request) {
+            let mut from = m[1].trim_matches(['"', '“', '”']).to_owned();
+            let to = m[2].trim_matches(['"', '“', '”']).to_owned();
+            if from.eq_ignore_ascii_case("the rent") || from.eq_ignore_ascii_case("rent") {
+                let money = Regex::new(r"AED\s+[0-9][0-9,.]*[0-9]")?;
+                let matches: Vec<_> = money.find_iter(&job.body).collect();
+                if matches.len() != 1 {
+                    return Err("Specify the exact amount to replace.".into());
+                }
+                from = matches[0].as_str().into();
+            }
+            if from.is_empty() || from == to || to.is_empty() || to.len() > 512 {
+                return Err("Specify two different, nonempty values.".into());
+            }
+            let locations: Vec<_> = job
+                .body
+                .lines()
+                .enumerate()
+                .filter(|(_, s)| s.contains(&from))
+                .map(|(i, s)| format!("Paragraph {}: {}", i + 1, s))
+                .collect();
+            if locations.is_empty() {
+                return Err("No exact matches in this document.".into());
+            }
+            let text = format!(
+                "Replace “{from}” with “{to}” in {} place(s).\n{}",
+                job.body.matches(&from).count(),
+                locations.join("\n")
+            );
+            (Edit::Replace(from, to), text)
+        } else if lower.contains("heading") && lower.contains("bold") {
+            let size = Regex::new(r"\b([0-9]{1,3})\s*(?:pt|point)")?
+                .captures(&lower)
+                .and_then(|m| m[1].parse::<u8>().ok())
+                .unwrap_or(14);
+            let headings: Vec<_> = job
+                .body
+                .lines()
+                .filter_map(|s| s.strip_prefix("## ").map(String::from))
+                .collect();
+            if headings.is_empty() || !(8..=72).contains(&size) {
+                return Err(
+                    "Choose a template with section headings and a size from 8 to 72 pt.".into(),
+                );
+            }
+            let text = format!("Make {} headings bold at {size} pt.", headings.len());
+            (Edit::Format(headings, size), text)
+        } else if let Some(m) =
+            Regex::new(r"(?i)^rewrite paragraph (\d+) as (.+)$")?.captures(request)
+        {
+            let n = m[1].parse::<usize>()?;
+            let from = job
+                .body
+                .lines()
+                .nth(n.checked_sub(1).ok_or("Number paragraphs from 1")?)
+                .ok_or("Paragraph not found")?;
+            if from.is_empty() || from.starts_with('#') || job.body.matches(from).count() != 1 {
+                return Err("Choose one unique body paragraph.".into());
+            }
+            (
+                Edit::Rewrite(from.into(), m[2].into()),
+                format!("Track a change to paragraph {n}:\n{}", &m[2]),
+            )
+        } else {
+            return Err("Try “Replace AED 5,000 with AED 6,000”, “Make all headings bold and 14 point”, or “Rewrite paragraph 5 as …”.".into());
+        };
+        self.pending = Some((job.id.clone(), job.revision.clone(), request.into(), edit));
+        Ok(json!({"description":description}))
+    }
+
+    fn apply(&mut self, mut job: Job, allow: bool) -> Result<Value> {
+        let (job_id, rev, request, edit) = self.pending.take().ok_or("No pending plan")?;
+        if job_id != job.id || rev != job.revision {
+            return Err("Draft changed. Rehearse again.".into());
+        }
+        if !allow {
+            return Ok(json!(job));
+        }
+        let root = self.root(&job)?;
+        let input = self.path(&job)?;
+        job.previous = Some(job.revision.clone());
+        job.revision = id();
+        let output = root.join(format!("{}.docx", job.revision));
+        let action = match &edit {
+            Edit::Replace(a, b) => {
+                job.body = job.body.replace(a, b);
+                WordAction::Replace(a, b)
+            }
+            Edit::Format(lines, size) => WordAction::Headings(lines.clone(), *size),
+            Edit::Rewrite(a, b) => {
+                job.body = job.body.replacen(a, b, 1);
+                WordAction::Rewrite(a, b)
+            }
+            Edit::Translate => {
+                if !job.cloud || job.model.is_empty() {
+                    return Err("No active translation provider".into());
+                }
+                let skill: Skill = serde_json::from_value(self.library_item("skill", &job.skill)?)?;
+                let mut translated = Vec::new();
+                for (index, line) in job.body.lines().enumerate() {
+                    let text = line.trim_start_matches('#').trim();
+                    if text.is_empty() {
+                        translated.push(String::new());
+                        continue;
+                    }
+                    let target = cl_llm::translate(&job.model, &skill, text)
+                        .map_err(|e| format!("Paragraph {}: {e}", index + 1))?;
+                    translated.push(format!(
+                        "{}{target}",
+                        &line[..line.len() - line.trim_start_matches('#').trim_start().len()]
+                    ));
+                }
+                job.source = std::mem::replace(&mut job.body, translated.join("\n"));
+                job.status = "review".into();
+                WordAction::Create(&job.body)
+            }
+        };
+        let source = if matches!(edit, Edit::Translate) {
+            None
+        } else {
+            Some(input.as_path())
+        };
+        word(&self.bin, &root, source, action, Some(&output))?;
+        if !job.source.is_empty() {
+            job.findings.clear();
+            for (i, (src, tgt)) in job.source.lines().zip(job.body.lines()).enumerate() {
+                if src.trim().is_empty() {
+                    continue;
+                }
+                for mut finding in cl_check::check_segment(src, tgt)? {
+                    finding["paragraph"] = json!(i + 1);
+                    job.findings.push(finding);
+                }
+            }
+        }
+        job.messages.push(message("user", &request));
+        job.messages.push(message(
+            "assistant",
+            "Saved a new Word version. The previous file is available with Undo.",
+        ));
+        self.persist_new(&job, &output, "edit")
+    }
+
+    pub fn call(&mut self, cmd: &str, data: Value, path: Option<&Path>) -> Result<Value> {
+        match cmd {
+            "job_list" => {
+                return Ok(
+                    json!({"jobs":self.store.list("job")?,"templates":self.store.list("template")?,"skills":self.store.list("skill")?,"provider":cl_llm::PROVIDER}),
+                );
+            }
+            "template_create" => {
+                let t = library::template(&data)?;
+                self.store.add("template", &t.id, json!(t))?;
+                return Ok(json!(t));
+            }
+            "skill_preview" | "skill_import" => {
+                let s = library::skill(&data)?;
+                if cmd == "skill_import" {
+                    self.store.add("skill", &s.id, json!(s))?;
+                }
+                return Ok(json!(s));
+            }
+            "job_create" => return self.create(&data, None),
+            "document_add" => return self.create(&data, Some(path.ok_or("Select a Word file")?)),
+            "provider_save_key" => {
+                cl_llm::save_key(field(&data, "key")?)?;
+                return Ok(json!(cl_llm::hint()));
+            }
+            "provider_delete_key" => {
+                cl_llm::delete_key()?;
+                return Ok(Value::Null);
+            }
+            "model_status" => return Ok(json!({"hint":cl_llm::hint()})),
+            _ => (),
+        }
+        let mut job = self.store.job(field(&data, "id")?)?;
+        match cmd {
+            "job_get" => Ok(json!(job)),
+            "job_settings" => {
+                let skill = field(&data, "skill")?;
+                self.library_item("skill", skill)?;
+                job.skill = skill.into();
+                job.cloud = data["cloud"] == true;
+                if job.cloud && (data["consent"] != true || cl_llm::hint().is_none()) {
+                    return Err("Save a key and confirm client permission first.".into());
+                }
+                job.model = if job.cloud {
+                    field(&data, "model")?.into()
+                } else {
+                    String::new()
+                };
+                self.pending = None;
+                self.store.save(
+                    &job,
+                    "",
+                    if job.cloud {
+                        "cloud_consent"
+                    } else {
+                        "local_only"
+                    },
+                )?;
+                Ok(json!(job))
+            }
+            "preview_get" => {
+                let page = data["page"].as_u64().unwrap_or(1).clamp(1, 9999) as u32;
+                let png = word(
+                    &self.bin,
+                    &self.root(&job)?,
+                    Some(&self.path(&job)?),
+                    WordAction::Preview(page),
+                    None,
+                )?;
+                Ok(json!(format!("data:image/png;base64,{png}")))
+            }
+            "chat_send" => self.plan(&job, field(&data, "text")?),
+            "chat_decide" => self.apply(job, data["allow"] == true),
+            "run_undo" => {
+                let (mut old, hash) = self
+                    .store
+                    .version(&job.id, job.previous.as_deref().ok_or("Nothing to undo")?)?;
+                self.path(&old)?;
+                old.cloud = job.cloud;
+                old.model = job.model;
+                old.skill = job.skill;
+                self.pending = None;
+                self.store.save(&old, &hash, "undo")?;
+                Ok(json!(old))
+            }
+            "job_export" => {
+                let dest = path.ok_or("Choose an export location")?;
+                let input = self.path(&job)?;
+                let bytes = match dest.extension().and_then(|s| s.to_str()) {
+                    Some("pdf") => {
+                        let root = self.root(&job)?;
+                        let pdf = root.join(format!("{}.pdf", id()));
+                        word(&self.bin, &root, Some(&input), WordAction::Copy, Some(&pdf))?;
+                        read(&pdf)?
+                    }
+                    Some("docx") => read(&input)?,
+                    _ => return Err("Choose a new .docx or .pdf filename.".into()),
+                };
+                write_new(dest, &bytes)?;
+                Ok(Value::Null)
+            }
+            _ => Err("Unsupported command".into()),
+        }
+    }
+}

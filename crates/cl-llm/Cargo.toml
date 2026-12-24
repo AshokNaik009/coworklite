@@ -1,0 +1,11 @@
+[package]
+name = "cl-llm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+reqwest.workspace = true
+keyring.workspace = true
+cl-types = { path = "../cl-types" }

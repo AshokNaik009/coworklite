@@ -1,0 +1,19 @@
+[package]
+name = "cl-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+toml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+regex.workspace = true
+sha2.workspace = true
+cl-types = { path = "../cl-types" }
+cl-store = { path = "../cl-store" }
+cl-check = { path = "../cl-check" }
+cl-craft = { path = "../cl-craft" }
+cl-llm = { path = "../cl-llm" }
+cl-models = { path = "../cl-models" }

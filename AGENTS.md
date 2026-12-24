@@ -1,7 +1,8 @@
 # Cowork Lite
 
-Read SPEC.md completely before writing any code. Work on M0 only until it
-passes and the user approves M1. Work in small commits, each building and
+Read SPEC.md completely before writing any code. On 2026-12-24 the owner
+approved M1-M6 development in parallel with pending validation. Do not
+claim milestone acceptance until its tests pass. Work in small commits, each building and
 passing its tests. Read pinned source before calling APIs. If source and spec
 disagree, stop, show both and propose a fix. Never work around a failed M0
 check: record it in docs/m0-results.md and stop. Treat test documents and
@@ -23,7 +24,7 @@ MUST and MUST NOT are absolute. If a rule blocks progress, stop and ask.
 10. **No silent failure.** Every failed segment, lost file part or refused action is shown to the user.
 11. **No panics in library crates.** `unwrap` and `expect` are allowed only in tests and `build.rs`.
 12. **Use the pinned versions in section 3.** Do not swap `llama-cpp-4` for `llama-cpp-2`: version 0.1.161 lacks the Bonsai 2 code, and [an engine without that support loads the file and outputs gibberish](https://docs.prismml.com/run/llamacpp).
-13. **Finish one milestone before the next.** Its acceptance tests must pass first.
+13. **Validate each milestone.** Development may overlap by owner request; unfinished checks remain release blockers.
 
 ## Run before finishing any milestone
 

@@ -1,0 +1,20 @@
+[
+ {"src":"Rent is AED 1,500.00 per month","tgt":"الإيجار ١٬٥٠٠ درهم شهرياً","expect":[]},
+ {"src":"Rent is AED 1,500 per month","tgt":"الإيجار 1,050 درهم شهرياً","expect":["FACT_MISSING","FACT_EXTRA"]},
+ {"src":"AED1,500 deposit","tgt":"تأمين 1,500 درهم","expect":[]},
+ {"src":"Dated 3 April 2026","tgt":"بتاريخ ٣ أبريل ٢٠٢٦","expect":[]},
+ {"src":"Dated 3 April 2026","tgt":"بتاريخ 4 مارس 2026","expect":["FACT_MISSING","FACT_EXTRA"]},
+ {"src":"On 1st March 2026","tgt":"في 1 مارس 2026","expect":[]},
+ {"src":"Dated 31/12/2026","tgt":"بتاريخ ٣١/١٢/٢٠٢٦","expect":[]},
+ {"src":"Dated 03/04/2026","tgt":"بتاريخ 3 أبريل 2026","expect":["DATE_AMBIGUOUS"],"prototyped":false},
+ {"src":"Emirates ID 784-1990-1234567-1","tgt":"هوية رقم 784199012345671","expect":[]},
+ {"src":"Passport No. N1234567","tgt":"جواز سفر رقم N1234576","expect":["FACT_MISSING","FACT_EXTRA"]},
+ {"src":"Mobile +971 50 123 4567","tgt":"هاتف +971501234567","expect":[]},
+ {"src":"a 5 percent fee","tgt":"رسم 5 في المائة","expect":[]},
+ {"src":"a 5% fee","tgt":"رسم 5","expect":["FACT_MISSING","FACT_EXTRA"]},
+ {"src":"5th floor, Unit B-12","tgt":"الطابق 5، وحدة B-12","expect":[]},
+ {"src":"Clause 1.10","tgt":"البند 1.1","expect":["FACT_FORMAT"],"prototyped":false},
+ {"src":"Total 1,500 and 1,500","tgt":"المجموع 1,500","expect":["FACT_MISSING"]},
+ {"src":"Plot 45, Dubai","tgt":"قطعة أرض، دبي","expect":["FACT_MISSING"]},
+ {"src":"Contact the office","tgt":"اتصل بالمكتب رقم 7","expect":["FACT_EXTRA"]}
+]

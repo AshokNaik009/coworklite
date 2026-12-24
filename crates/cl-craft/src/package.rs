@@ -181,6 +181,13 @@ pub fn snapshot(bytes: &[u8], main: &str) -> Result<Snapshot> {
 }
 
 impl Snapshot {
+    pub fn paragraphs(&self) -> Result<&[String]> {
+        self.parts
+            .get("word/document.xml")
+            .map(|p| p.text.as_slice())
+            .ok_or_else(|| "No Word paragraphs".into())
+    }
+
     pub fn changes(&self, other: &Self) -> Vec<String> {
         let mut changes = Vec::new();
         if self.images != other.images {

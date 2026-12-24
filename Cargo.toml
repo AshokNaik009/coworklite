@@ -1,5 +1,5 @@
 [workspace]
-members = ["tools/cl-bench"]
+members = ["tools/cl-bench", "apps/desktop/src-tauri", "crates/*"]
 resolver = "3"
 
 [workspace.package]
@@ -7,6 +7,22 @@ edition = "2024"
 rust-version = "1.98"
 
 [workspace.dependencies]
+tauri = "=2.13.1"
+tauri-build = "=2.8.1"
+serde = { version = "=1.0.230", features = ["derive"] }
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+toml = "=0.9.8"
+rusqlite_migration = "=2.9.0"
+uuid = { version = "=1.30.0", features = ["v7"] }
+regex = "=1.13.2"
+rust_decimal = "=1.43.0"
+strsim = "=0.11.1"
+reqwest = { version = "=0.13.5", features = ["blocking", "json"] }
+keyring = "=4.2.0"
+minisign-verify = "=0.3.2"
+pdfium-render = "=0.9.8"
+llama-cpp-4 = { version = "=0.13.0", default-features = false, features = ["mtmd"] }
+monty-pool = "=1.7.0"
 serde_json = "=1.0.157"
 sha2 = "=0.11.3"
 roxmltree = "=0.21.2"

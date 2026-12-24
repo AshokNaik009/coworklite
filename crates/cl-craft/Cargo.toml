@@ -1,0 +1,12 @@
+[package]
+name = "cl-craft"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+roxmltree.workspace = true
+cl-types = { path = "../cl-types" }

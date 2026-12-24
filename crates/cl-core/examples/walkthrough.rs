@@ -1,0 +1,33 @@
+//! Synthetic UI walkthrough transport. Never linked into the desktop app.
+use cl_core::Engine;
+use serde_json::{Value, json};
+use std::io::{self, BufRead};
+use std::path::Path;
+
+fn main() -> cl_types::Result<()> {
+    let base = std::env::temp_dir().join(format!("cowork-demo-{}", uuid::Uuid::now_v7()));
+    let mut office = Engine::open(&base, Path::new("apps/desktop/src-tauri/craft"))?;
+    for line in io::stdin().lock().lines() {
+        let req: Value = serde_json::from_str(&line?)?;
+        let cmd = req["cmd"].as_str().ok_or("Missing command")?;
+        if cmd.starts_with("provider_") || cmd == "job_settings" || cmd == "model_status" {
+            println!(
+                "{}",
+                json!({"error":"Provider access disabled during demo"})
+            );
+            continue;
+        }
+        let export = base.join("Export.docx");
+        let path = if cmd == "job_export" {
+            Some(export.as_path())
+        } else {
+            None
+        };
+        let result = match office.call(cmd, req["data"].clone(), path) {
+            Ok(data) => json!({"value":data}),
+            Err(error) => json!({"error":error.to_string()}),
+        };
+        println!("{result}");
+    }
+    Ok(())
+}

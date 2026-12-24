@@ -65,7 +65,7 @@ Everything except the window’s interface is Rust. Versions were current on 24 
 | --- | --- | --- |
 | `tauri` | 2.13.1 | App shell. Version 3 is still alpha |
 | `llama-cpp-4` | 0.13.0 | Local model |
-| `rusqlite` with `bundled` | 0.44.0 | Database and full-text search |
+| `rusqlite` with `bundled` | 0.43.0 | Database and full-text search; owner-approved compatibility pin for `rusqlite_migration` 2.9.0 |
 | `rusqlite_migration` | 2.9.0 | Schema changes |
 | `reqwest` | 0.13.5 | Downloads and API calls |
 | `tokio` | 1.55.0 | Async work |
