@@ -1,0 +1,7 @@
+/.m0/
+/target/
+*.gguf
+*.part
+.env
+.env.*
+.DS_Store
