@@ -1,4 +1,5 @@
 /.m0/
+/coworklite-models/
 /target/
 *.gguf
 *.part
