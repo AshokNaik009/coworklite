@@ -53,7 +53,7 @@ const caption = async (text) => {
       bar = document.createElement("div");
       bar.id = "guide";
       bar.style.cssText =
-        'position:fixed;bottom:0;left:0;right:0;background:#123e35;color:white;font:600 19px/62px "Manrope Variable";text-align:center;z-index:50';
+        'position:fixed;bottom:0;left:0;right:0;background:#273244;color:white;font:500 19px/62px "Inter Variable";text-align:center;z-index:50';
       document.body.append(bar);
     }
     bar.textContent = text;
@@ -192,6 +192,54 @@ try {
     "11   /   The skill is now in the library. Select it in the job’s settings.",
   );
   await capture("08-skills");
+  await click("Settings");
+  await click("Dark");
+  await page.getByText("Optional Doer").waitFor();
+  await caption(
+    "12   /   Pick a theme and review model downloads. This demo uses an empty model folder.",
+  );
+  await capture("09-settings");
+  await click("Cancel");
+  await page.reload();
+  await click("Marina lease");
+  await page.locator("img.doc").waitFor();
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+  await click("Edit text");
+  await page.locator("select").selectOption("1");
+  await page
+    .locator("form textarea")
+    .fill("Reference: DXB-2026-014 | Dubai Marina, UAE");
+  await caption(
+    "13   /   Edit a paragraph yourself. Save a new version without using an AI model.",
+  );
+  await capture("10-manual");
+  await click("Save changes");
+  await page.getByText("Undo last edit").waitFor();
+  assert.match(
+    requests.find((r) => r.cmd === "manual_edit").value.body,
+    /Dubai Marina, UAE/,
+  );
+  await page
+    .locator(".compose textarea")
+    .fill("change the rerence number ro DXB to SSE");
+  await click("Send");
+  await page.getByText("Proposed changes").waitFor();
+  await caption(
+    "14   /   Review the exact reference and the paragraphs that will change.",
+  );
+  await capture("11-reference");
+  await click("Run");
+  await page.getByText("New version saved",{exact:true}).waitFor();
+  await page.locator("img.doc").waitFor();
+  assert.equal(
+    requests
+      .filter((r) => r.cmd === "chat_decide")
+      .at(-1)
+      .value.body.match(/SSE-2026-014/g)?.length,
+    2,
+  );
+  await page.waitForTimeout(3900);
+  await capture("12-dark");
 } catch (error) {
   console.error((await page.locator("body").innerText()).slice(-400));
   throw error;
@@ -201,7 +249,19 @@ try {
   engine.stdin.end();
 }
 execFileSync(process.env.FFMPEG || "ffmpeg", [
-  "-hide_banner","-loglevel","error","-n","-i",recording,
-  "-c:v","libx264","-crf","18","-pix_fmt","yuv420p","-movflags","+faststart",
+  "-hide_banner",
+  "-loglevel",
+  "error",
+  "-n",
+  "-i",
+  recording,
+  "-c:v",
+  "libx264",
+  "-crf",
+  "18",
+  "-pix_fmt",
+  "yuv420p",
+  "-movflags",
+  "+faststart",
   process.env.DEMO_FILE || "docs/demo/cowork-lite.mp4",
 ]);

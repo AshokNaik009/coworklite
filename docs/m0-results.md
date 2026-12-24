@@ -1,7 +1,7 @@
 # M0 results - 24 December 2026
 
 **Incomplete.** Only the macOS build and MCP discovery portion of the
-first check has passed. M1 is not started.
+first check has passed. Desktop development is proceeding in parallel.
 
 ## Craft CLI builds
 
@@ -37,8 +37,8 @@ cargo run --locked -p cl-bench -- .m0/target/debug
 The manual `M0 Craft smoke tests` workflow pins full upstream commits.
 It passed actionlint 1.7.12 locally; no hosted jobs have run.
 `cargo fmt --all --check`, workspace Clippy with warnings denied and
-`cargo test --workspace` passed. No desktop package exists for the npm
-check yet. Do not mark the milestone complete.
+`cargo test --workspace` passed. Desktop tests now run separately.
+Do not mark the milestone complete.
 
 ## Local round-trip tool
 
@@ -88,3 +88,16 @@ are unsupported and stop comparison.
 No stop threshold has been evaluated. The next evidence needed for the
 first check is a Windows and Linux build. Keep any customer material out
 of both repositories, including issues and workflow logs.
+
+### Local engine follow-up
+
+All four staged files passed SHA-256. On Apple silicon the Reader and 9B
+Doer each returned Paris, but the initial probe aborted at process exit:
+the static worker still owned the model during Metal teardown. This run
+does not count as a clean pass. The worker must be joined before exit.
+
+After closing the request channel and joining the worker on shutdown,
+`target/debug/examples/health coworklite-models/staging reader doer`
+returned Paris for both models and exited with status 0. This verifies
+loading and switching on this Mac, not Arabic quality, scan processing,
+the optional 27B model or the 50-request planning benchmark.

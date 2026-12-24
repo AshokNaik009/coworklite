@@ -10,7 +10,7 @@ templates, import translation instructions, generate a real Word draft,
 preview a proposed edit, run it and undo it. No cloud key or local weights
 are needed for this workflow.
 
-[Watch the walkthrough](docs/demo/cowork-lite.mp4) ·
+[Watch the updated walkthrough](docs/demo/editor-preview.mp4) ·
 [Beta test guide](docs/beta-testing.md) · [M0 test results](docs/m0-results.md) ·
 [Full product specification](SPEC.md)
 
@@ -19,7 +19,7 @@ are needed for this workflow.
 ### What this build does not do
 
 The local assistant recognises a small set of edit commands, not arbitrary
-instructions. Local model inference, the sandbox, a resumable translation
+instructions. Doer-driven planning, the sandbox, a resumable translation
 queue, translation memory, complete role-based approvals, spreadsheet and
 slide editing in the UI, PDF intake and OCR are not ready. The Word editor
 can export a PDF; this is not PDF ingestion. Arabic UI coverage is partial.
@@ -35,7 +35,7 @@ There is no signed installer. The spec describes goals, not shipped features.
 | Windows | Microsoft C++ Build Tools with the Desktop development with C++ workload, Windows SDK and WebView2 |
 | Linux development | WebKitGTK 4.1 and native build dependencies. Follow the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your distribution. |
 | Document editors | Separate, pinned WordCraft, GridCraft and DeckCraft command-line binaries. No Office subscription is needed for the probe. |
-| Future local AI | CMake and Clang for the engine. Plan for 16 GB RAM and 10.89 GB of weights for the default pair including vision. Not required for this preview. |
+| Optional local AI | CMake and Clang for the engine. Plan for 16 GB RAM and 10.89 GB of weights for the default pair including vision. The Reader alone needs a 4.22 GB download. |
 
 The file probe needs neither a model nor a cloud key. Network access is
 needed for initial tool and dependency downloads. Keep real files, keys,
@@ -93,6 +93,15 @@ data → Create Word draft. In the assistant, choose “Change the rent to
 AED 6,000”. Check the exact match, click **Run**, then **Undo last edit**.
 Use **Export** with a new filename. Saving over existing files is refused.
 
+**Manual editing:** choose **Edit text**, select a paragraph, change its text
+and choose **Save changes**. This edits one unique, nonempty paragraph at
+a time, not rich text. For repeated content use a chat plan, for example
+`Change the reference number from DXB to SSE`. Review both occurrences of
+`SSE-2026-014` before running it. Both workflows support Undo.
+
+Choose **Settings → Appearance** or use the sidebar to switch themes. The
+choice is saved locally; the Word preview still shows the printed colours.
+
 ## Optional: run the document probe
 
 Check all three editor connections, then try a **synthetic** Office file:
@@ -110,6 +119,28 @@ its SHA-256 and asks the editor to open and save a working copy. Inspect
 difference or error. A clean comparison does not prove visual fidelity.
 
 ## Model setup
+
+**Settings → Local models** shows local files without contacting a server.
+Choose **Download** or **Resume** for a pinned Hugging Face file, or the
+folder icon to install a matching local GGUF. Downloads are opt-in and
+checked against build-time sizes and SHA-256 hashes. The signed online
+catalogue is not yet deployed. The app uses `CL_MODEL_DIR` if set;
+development builds otherwise detect `coworklite-models/staging` in this
+checkout, falling back to the app data `models` directory.
+
+To enable experimental offline Reader translation, install CMake and Clang,
+then run from the project root:
+
+```bash
+npm --prefix apps/desktop run desktop -- --features local
+```
+
+Choose **Verify** next to Reader to load and health-check it. A file marked
+**Downloaded** has the expected length, **Verified** means its checksum
+passed, and **Ready** means the Reader also passed its load test. The
+default build can manage files but does not run inference. The Doer and
+vision files can be staged; they do not enable open-ended chat or OCR yet.
+Only use fictional test data. Translation accuracy has not been validated.
 
 The optional cloud path is experimental and has not been tested against a
 live provider. Open a template job, choose **Job settings**, select a skill,
