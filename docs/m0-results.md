@@ -40,6 +40,40 @@ It passed actionlint 1.7.12 locally; no hosted jobs have run.
 `cargo test --workspace` passed. No desktop package exists for the npm
 check yet. Do not mark the milestone complete.
 
+## Local round-trip tool
+
+Run against approved local files only. The destination must not exist and
+must be outside any synced or version-controlled folder. It retains
+confidential intake copies, SHA-256 records, work copies and saved results.
+
+```sh
+cargo run --locked -p cl-bench -- .m0/target/debug roundtrip \
+  "$HOME/cowork-private-run-01" /absolute/path/to/input.docx
+```
+
+Multiple inputs are processed in argument order, one confined MCP session
+per file. `open_*` and `save_*` receive only working paths. A difference,
+editor warning or failed call stops the run. `report.json` records changes
+by sorted part number, without client text. For safety the probe rejects
+external relationships (including hyperlinks), VBA and ActiveX parts,
+over 4,096 entries, over 32 MiB per part, over 128 MiB compressed or
+over 256 MiB total unpacked. It is not a production file sandbox.
+
+On macOS a generated two-paragraph English/Arabic DOCX passed an actual
+WordCraft open/save and the original and intake SHA-256 matched. This is
+not one of the 20 real files. Four Rust tests passed, including synthetic
+header loss, moved formulas, shared strings and unsafe package rejection.
+No live spreadsheet or presentation round trip has been evaluated.
+
+The comparator checks paragraph runs, named sheets, cell contents and
+formula text by address, structural counts and media hashes. It uses part
+paths rather than resolving the complete relationship graph: renumbered
+parts may trigger a false difference, and reordered slide references or
+reassigned pictures may escape detection. It does not verify rendering,
+formatting, every field type or the authenticity of the local binaries.
+Use trusted local builds only. Shared formulas without explicit text
+are unsupported and stop comparison.
+
 ## Remaining evidence
 
 - No office corpus supplied: 0/20 round trips tested. No loss rate measured.

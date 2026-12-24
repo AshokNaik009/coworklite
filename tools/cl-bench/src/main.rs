@@ -1,3 +1,6 @@
+mod package;
+mod roundtrip;
+
 use serde_json::{Value, json};
 use std::env;
 use std::error::Error;
@@ -46,7 +49,7 @@ fn verify_tools(editor: &Editor, result: &Value) -> Result<()> {
     Ok(())
 }
 
-fn probe(editor: &Editor, bin: &Path, root: &Path) -> Result<()> {
+fn probe(editor: &Editor, bin: &Path, root: &Path, calls: &[(&str, &Path)]) -> Result<()> {
     let exe = bin.join(format!("{}-cli{}", editor.name, env::consts::EXE_SUFFIX));
     let mut command = Command::new(exe);
     command
@@ -63,6 +66,7 @@ fn probe(editor: &Editor, bin: &Path, root: &Path) -> Result<()> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()?;
     let result = (|| -> Result<()> {
         let mut input = child.stdin.take().ok_or("missing stdin")?;
@@ -98,9 +102,30 @@ fn probe(editor: &Editor, bin: &Path, root: &Path) -> Result<()> {
         let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
         writeln!(input, "{ready}\n{list}")?;
-        verify_tools(editor, &receive(2)?)
+        verify_tools(editor, &receive(2)?)?;
+        for (id, (name, path)) in (3u32..).zip(calls) {
+            let call = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name,"arguments":{"path":path.to_str().ok_or("non-UTF8 job path")?}}});
+            writeln!(input, "{call}")?;
+            let response = receive(id)?;
+            if response["isError"] == true || !response["content"].is_array() {
+                return Err(format!("{} rejected {name}", editor.name).into());
+            }
+            // Never print the response: it may contain names, paths or client text.
+            if let Some(text) = response["content"][0]["text"].as_str()
+                && let Ok(data) = serde_json::from_str::<Value>(text)
+                && let Some(warnings) = data["warnings"].as_array()
+                && !warnings.is_empty()
+            {
+                return Err(format!(
+                    "{name}: {} editor warnings; review required",
+                    warnings.len()
+                )
+                .into());
+            }
+        }
+        Ok(())
     })();
-    // This disposable session never opens a client file.
     if child.try_wait()?.is_none() {
         child.kill()?;
     }
@@ -112,6 +137,9 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let bin = fs::canonicalize(args.next().ok_or("usage: cl-bench BIN_DIR [editor]")?)?;
     let selected = args.next();
+    if selected.as_deref() == Some("roundtrip") {
+        return roundtrip::run(&bin, args);
+    }
     if args.next().is_some()
         || selected
             .as_ref()
@@ -126,7 +154,7 @@ fn main() -> Result<()> {
     for editor in EDITORS {
         if selected.as_ref().is_none_or(|s| s == editor.name) {
             println!("Checking {} {}", editor.name, editor.version);
-            let result = probe(editor, &bin, &root);
+            let result = probe(editor, &bin, &root, &[]);
             if result.is_err() {
                 fs::remove_dir(&root)?;
             }
