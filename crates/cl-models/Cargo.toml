@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+reqwest.workspace = true
+fs2 = "=0.4.3"
 serde_json.workspace = true
 sha2.workspace = true
 minisign-verify.workspace = true

@@ -9,3 +9,12 @@ serde_json.workspace = true
 reqwest.workspace = true
 keyring.workspace = true
 cl-types = { path = "../cl-types" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-4 = { workspace = true, optional = true, features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+llama-cpp-4 = { workspace = true, optional = true }
+
+[features]
+local = ["dep:llama-cpp-4"]

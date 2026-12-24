@@ -10,7 +10,18 @@ fn main() -> cl_types::Result<()> {
     for line in io::stdin().lock().lines() {
         let req: Value = serde_json::from_str(&line?)?;
         let cmd = req["cmd"].as_str().ok_or("Missing command")?;
-        if cmd.starts_with("provider_") || cmd == "job_settings" || cmd == "model_status" {
+        if cmd == "model_inventory" {
+            println!(
+                "{}",
+                json!({"value":cl_models::inventory(&base.join("models"))})
+            );
+            continue;
+        }
+        if cmd == "model_status" {
+            println!("{}", json!({"value":{"hint":null}}));
+            continue;
+        }
+        if cmd.starts_with("provider_") || cmd == "job_settings" {
             println!(
                 "{}",
                 json!({"error":"Provider access disabled during demo"})

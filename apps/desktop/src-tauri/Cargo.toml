@@ -12,8 +12,10 @@ sha2.workspace = true
 tauri.workspace = true
 serde_json.workspace = true
 cl-core = { path = "../../../crates/cl-core" }
+cl-models = { path = "../../../crates/cl-models" }
 rfd = "=0.18.0"
 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+local = ["cl-core/local"]

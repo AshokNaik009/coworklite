@@ -8,8 +8,44 @@ use tauri::Manager;
 
 type Office = Arc<Mutex<Engine>>;
 
-async fn run(office: Office, cmd: &'static str, data: Value) -> Result<Value, String> {
+#[tauri::command]
+fn chat_stop() {
+    cl_core::stop();
+}
+
+async fn run(
+    app: tauri::AppHandle,
+    office: Office,
+    cmd: &'static str,
+    data: Value,
+) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Download and poll independently of the job and inference lock.
+        if matches!(
+            cmd,
+            "model_inventory" | "model_download" | "model_install_file"
+        ) {
+            let dir = cl_models::directory(&app.path().app_data_dir().map_err(|e| e.to_string())?);
+            if cmd != "model_inventory" {
+                let source = if cmd == "model_install_file" {
+                    Some(
+                        FileDialog::new()
+                            .add_filter("Model", &["gguf"])
+                            .pick_file()
+                            .ok_or("Cancelled")?,
+                    )
+                } else {
+                    None
+                };
+                cl_models::install(
+                    &dir,
+                    data["role"].as_str().ok_or("Select a model")?,
+                    source.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            return Ok(cl_models::inventory(&dir));
+        }
         let path = match cmd {
             "document_add" => Some(
                 FileDialog::new()
@@ -47,8 +83,8 @@ macro_rules! commands {
     ($($name:ident),+) => {
         $(
             #[tauri::command]
-            async fn $name(office:tauri::State<'_, Office>, data:Value)->Result<Value,String>{
-                run(office.inner().clone(),stringify!($name),data).await
+            async fn $name(app:tauri::AppHandle,office:tauri::State<'_, Office>, data:Value)->Result<Value,String>{
+                run(app,office.inner().clone(),stringify!($name),data).await
             }
         )+
         fn main()->Result<(), Box<dyn std::error::Error>>{
@@ -62,8 +98,9 @@ macro_rules! commands {
                     app.manage(Arc::new(Mutex::new(Engine::open(&base,&bin)?)));
                     Ok(())
                 })
-                .invoke_handler(tauri::generate_handler![$($name),+])
-                .run(tauri::generate_context!())?;
+                .invoke_handler(tauri::generate_handler![chat_stop,$($name),+])
+                .build(tauri::generate_context!())?
+                .run(|_,event|if matches!(event,tauri::RunEvent::Exit){cl_core::shutdown()});
             Ok(())
         }
     }
@@ -81,9 +118,14 @@ commands!(
     skill_preview,
     skill_import,
     chat_send,
+    manual_edit,
     chat_decide,
     run_undo,
     provider_save_key,
     provider_delete_key,
+    model_inventory,
+    model_download,
+    model_install_file,
+    model_verify,
     model_status
 );

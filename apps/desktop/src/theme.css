@@ -1,0 +1,381 @@
+:root {
+  color-scheme: light;
+  --surface: #fff;
+  --canvas: #f4f6f9;
+  --navy: #1c273a;
+  --slate: #2e3c52;
+  --line: #d7dbe3;
+  --text: #161616;
+  --muted: #505d70;
+  --green: #006738;
+  --mint: #00db75;
+  --edge: #48a35a;
+  --pale: #e6ebf3;
+  --alert: #942b1e;
+  font:
+    15px/1.5 "Inter Variable",
+    "Noto Sans Arabic Variable",
+    sans-serif;
+  color: var(--text);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface: #1c273a;
+  --canvas: #111b2d;
+  --text: #fafafa;
+  --muted: #c1cad7;
+  --line: #40526f;
+  --green: #61efa9;
+  --edge: #00f583;
+  --pale: #2e3c52;
+  --alert: #ffb4a9;
+}
+body,
+.scroll,
+.canvas,
+.help,
+pre,
+.drop,
+.guide,
+.empty,
+.assistant,
+.plan,
+.modal label.consent {
+  background: var(--canvas);
+}
+.app,
+aside,
+header,
+article,
+.modal,
+.review,
+.listItem,
+.compose,
+.search,
+.compose textarea,
+.modal input:not([type="checkbox"]),
+select,
+.modal textarea {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--line);
+}
+.user,
+.count,
+.pill,
+.chips span,
+button:hover,
+aside button.active,
+.toolbar button.chosen {
+  background: var(--pale);
+  color: var(--text);
+}
+.guide,
+.empty,
+.plan p,
+.previewText p,
+.previewText p.bold,
+aside button:not(.primary),
+.toolbar button:not(.icon) {
+  color: var(--text);
+}
+.recent,
+.recents p,
+.brand em,
+.cardFoot .icon svg,
+.suggestions svg,
+.segment b {
+  color: var(--muted);
+}
+.hint svg,
+.privacy,
+.toolbar button.chosen,
+.link svg,
+.tile svg {
+  color: var(--green);
+}
+.privacy.cloud,
+.models [role="alert"],
+.segment p.finding {
+  color: var(--alert);
+}
+.sideBottom,
+.recent,
+.cardFoot,
+.plan,
+.drop {
+  border-color: var(--line);
+}
+button,
+button.primary,
+.pill,
+.count,
+.chips span,
+.stamp {
+  border-radius: 9999px;
+}
+button,
+strong,
+.modal label,
+.suggestions button,
+button.link {
+  font-weight: 500;
+}
+button.primary {
+  background: var(--mint);
+  color: #003f16;
+  border: 1px solid var(--edge);
+  box-shadow: none;
+  min-height: 40px;
+  padding: 8px 18px;
+}
+button.primary:hover {
+  background: #00f583;
+}
+button.primary.icon {
+  padding: 9px;
+}
+button.border {
+  background: var(--slate);
+  border-color: #4b6286;
+  color: white;
+  box-shadow: none;
+}
+button.border:hover {
+  background: #3d4f6c;
+}
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline-color: var(--mint);
+}
+.brand {
+  font:
+    700 23px "Space Grotesk Variable",
+    sans-serif;
+}
+.brand svg rect,
+.messages > svg rect {
+  fill: #273244;
+}
+.brand svg path:last-child,
+.messages > svg path:last-child {
+  fill: var(--mint);
+}
+.brand svg path:nth-child(3),
+.messages > svg path:nth-child(3) {
+  fill: #75cdff;
+}
+h2,
+h3 {
+  font-weight: 500;
+  letter-spacing: -0.03em;
+}
+h2 {
+  font-size: 25px;
+  font-weight: 400;
+}
+h3 {
+  font-size: 18px;
+}
+.hero,
+article,
+.modal,
+.listItem,
+.guide,
+.review,
+.compose,
+.plan,
+.assistant,
+.user {
+  border-radius: 16px;
+  box-shadow: none;
+}
+.hero {
+  background:
+    radial-gradient(ellipse 65% 160% at 99% 0%, #0055ff, transparent 78%),
+    var(--navy);
+}
+.hero h1 {
+  font:
+    400 clamp(30px, 3.4vw, 54px) / 1.15 "Inter Variable",
+    "Noto Sans Arabic Variable",
+    sans-serif;
+}
+.hero small {
+  color: #85d69c;
+}
+.hero p {
+  color: #fafafa;
+}
+.sky circle:first-child {
+  fill: #75cdff;
+}
+.sky > path:nth-of-type(1) {
+  fill: #4b82ff;
+}
+.sky > path:nth-of-type(2) {
+  fill: #0055ff;
+}
+.sky > path:nth-of-type(3) {
+  fill: #111b2d;
+}
+.sky g {
+  stroke: #85d69c;
+}
+article:hover {
+  box-shadow: none;
+  border-color: var(--muted);
+}
+button.cardTop {
+  border-radius: 0;
+}
+.cardBody p,
+.listItem p,
+.modal p,
+.messages,
+.suggestions button {
+  font-size: 14px;
+  font-weight: 400;
+}
+.paperArt {
+  --art: #dce6fb;
+  --ink: #325388;
+}
+.color0 {
+  --art: #ccebdc;
+  --ink: #005638;
+}
+.color1 {
+  --art: #ffedd7;
+  --ink: #814620;
+}
+[data-theme="dark"] .paperArt {
+  background-color: #273a58;
+}
+[data-theme="dark"] .color0 {
+  background-color: #214746;
+}
+[data-theme="dark"] .color1 {
+  background-color: #594034;
+}
+.toolbar button.border {
+  color: white;
+}
+.toolbar {
+  gap: 5px;
+  padding: 0 12px;
+}
+.compose,
+.doc,
+.modal {
+  box-shadow: none;
+}
+.modal.settings {
+  width: min(650px, 94vw);
+}
+.settings h3 {
+  margin-bottom: 12px;
+}
+.appearance,
+.modelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.appearance,
+.models {
+  padding-bottom: 18px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.switcher {
+  display: flex;
+  background: var(--slate);
+  padding: 4px;
+  border-radius: 9999px;
+}
+.switcher button {
+  padding: 7px 16px;
+  color: #fafafa;
+  font-size: 14px;
+}
+.switcher button[aria-pressed="true"] {
+  color: #161616;
+  background: #fff;
+}
+.modelRow {
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+}
+.modelRow p {
+  margin: 0;
+  font-size: 13px;
+}
+.modelRow small,
+pre {
+  font:
+    12px/1.6 "Space Mono",
+    monospace;
+  color: var(--muted);
+}
+.modelRow button {
+  font-size: 13px;
+}
+.modelRow progress {
+  display: block;
+  accent-color: var(--mint);
+  height: 7px;
+  margin-top: 6px;
+}
+.settings .actions {
+  position: sticky;
+  bottom: -26px;
+  background: var(--surface);
+  padding: 14px 0;
+}
+.toast {
+  background: #273244;
+  border: 1px solid #4b6286;
+}
+@media (max-width: 1100px) {
+  .brand {
+    font-size: 19px;
+  }
+  .toolbar button:not(.icon) {
+    padding: 6px 8px;
+  }
+  .toolbar {
+    font-size: 12px;
+  }
+}
+@media (max-width: 700px) {
+  .toolbar {
+    padding: 0 5px;
+    gap: 1px;
+  }
+  .toolbar button:not(.icon) {
+    padding: 5px;
+  }
+  .hero h1 {
+    font-size: 25px;
+  }
+  .hero p {
+    font-size: 12px;
+  }
+  .sectionHead .search {
+    min-width: 94px;
+  }
+  .app:not(.collapsed) header .border {
+    display: none;
+  }
+  .modal.settings {
+    padding: 16px;
+  }
+  .settings .actions {
+    bottom: -16px;
+  }
+}

@@ -23,6 +23,8 @@ import {
   LockKeyhole,
   Minus,
   Monitor,
+  Moon,
+  Sun,
   PanelLeft,
   Plus,
   Search,
@@ -34,9 +36,13 @@ import {
   X,
   ZoomIn,
 } from "lucide-react";
-import "@fontsource-variable/manrope";
+import "@fontsource-variable/inter";
+import "@fontsource-variable/space-grotesk";
+import "@fontsource/space-mono/latin-400.css";
 import "@fontsource-variable/noto-sans-arabic";
 import "./style.css";
+import "./theme.css";
+import { usePreferences } from "./preferences";
 import { fieldNames, fillPreview, skillFiles } from "./fields";
 
 type Template = {
@@ -81,9 +87,11 @@ type Workspace = {
   skills: Skill[];
   jobs: Job[];
   provider: string;
+  local: boolean;
 };
 type Panel = "templates" | "skills" | "jobs" | "editor";
 type Modal =
+  | "manual"
   | "create"
   | "use"
   | "import"
@@ -180,18 +188,28 @@ function App() {
     skills: [],
     jobs: [],
     provider: "",
+    local: false,
   });
   const [panel, setPanel] = useState<Panel>("templates");
+  const [paragraph, setParagraph] = useState(0);
+  const [edited, setEdited] = useState("");
   const [modal, setModal] = useState<Modal>("");
   const [arabic, setArabic] = useState(false);
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [notice, setNotice] = useState("");
   const [search, setSearch] = useState(""),
-    [collapsed, setCollapsed] = useState(false);
+    [collapsed, setCollapsed] = useState(() => window.innerWidth <= 700);
   const [selected, setSelected] = useState<Template>(),
     [skill, setSkill] = useState<Skill>(),
     [job, setJob] = useState<Job>();
+  const paragraphs = (job?.body || "")
+    .split("\n")
+    .map((line) => line.replace(/^#{1,2} /, "").trim());
+  const chooseParagraph = (i: number) => {
+    setParagraph(i);
+    setEdited(paragraphs[i] || "");
+  };
   const [draft, setDraft] = useState(""),
     [title, setTitle] = useState(""),
     [client, setClient] = useState(""),
@@ -214,6 +232,7 @@ function App() {
     chat = useRef<HTMLDivElement>(null);
   const t = (en: string, ar: string) => (arabic ? ar : en);
   const current = panel === "editor" ? job : undefined;
+  const preferences = usePreferences(modal === "settings", ws.local);
   const visible = (text: string) =>
     text.toLowerCase().includes(search.toLowerCase());
   const reload = async () => setWs(await call<Workspace>("job_list"));
@@ -413,6 +432,12 @@ function App() {
           )}
         </div>
         <div className="sideBottom">
+          <button onClick={preferences.toggle}>
+            {preferences.dark ? <Sun /> : <Moon />}
+            {preferences.dark
+              ? t("Light mode", "الوضع الفاتح")
+              : t("Dark mode", "الوضع الداكن")}
+          </button>
           <button onClick={() => setArabic(!arabic)}>
             <Globe2 />
             {t("العربية", "English")}
@@ -692,6 +717,16 @@ function App() {
                   {t("Review", "مراجعة")}
                 </button>
                 <div className="spacer" />
+                <button
+                  className="border"
+                  disabled={busy || !!plan || !current.body.trim()}
+                  onClick={() => {
+                    chooseParagraph(paragraphs.findIndex(Boolean));
+                    setModal("manual");
+                  }}
+                >
+                  {t("Edit text", "تعديل النص")}
+                </button>
                 {!review && (
                   <>
                     <button
@@ -744,7 +779,7 @@ function App() {
                               {current.findings
                                 ?.filter((f) => f.paragraph === i + 1)
                                 .map((f, n) => (
-                                  <p key={n} style={{ color: "#923d31" }}>
+                                  <p key={n} className="finding">
                                     {f.rule} <bdi>{f.expected || f.found}</bdi>
                                   </p>
                                 ))}
@@ -840,7 +875,9 @@ function App() {
                       disabled={!!plan || busy}
                       key={x}
                       onClick={() =>
-                        x === "Translate to Arabic" && !current.cloud
+                        x === "Translate to Arabic" &&
+                        !current.cloud &&
+                        !ws.local
                           ? settings()
                           : send(x)
                       }
@@ -939,17 +976,34 @@ function App() {
         <div
           className="overlay"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !busy) close();
+            if (e.target === e.currentTarget && !busy && modal !== "manual")
+              close();
           }}
         >
           <form
             role="dialog"
             className={
-              "modal " + (modal === "use" || modal === "create" ? "wide" : "")
+              "modal " +
+              (modal === "use" || modal === "create"
+                ? "wide"
+                : modal === "settings"
+                  ? "settings"
+                  : "")
             }
             onSubmit={(e) => {
               e.preventDefault();
               void perform(async () => {
+                if (modal === "manual" && current) {
+                  await saved(
+                    await call<Job>("manual_edit", {
+                      id: current.id,
+                      revision: current.revision,
+                      index: paragraph,
+                      text: edited,
+                    }),
+                  );
+                  setNotice("Manual edit saved. Undo is available.");
+                }
                 if (modal === "create") {
                   const tpl = await call<Template>("template_create", {
                     title,
@@ -1021,6 +1075,7 @@ function App() {
                 {
                   {
                     create: t("New template", "قالب جديد"),
+                    manual: t("Edit document text", "تعديل نص المستند"),
                     use: selected?.title,
                     upload: t("Open Word file", "فتح ملف وورد"),
                     import: t("Import skill", "استيراد مهارة"),
@@ -1042,6 +1097,40 @@ function App() {
                 <X />
               </button>
             </div>
+            {modal === "manual" && (
+              <>
+                <label>
+                  Paragraph
+                  <select
+                    value={paragraph}
+                    onChange={(e) => chooseParagraph(Number(e.target.value))}
+                  >
+                    {paragraphs.map(
+                      (s, i) =>
+                        s && (
+                          <option key={i} value={i}>
+                            {i + 1}. {s.slice(0, 52)}
+                          </option>
+                        ),
+                    )}
+                  </select>
+                </label>
+                <label>
+                  Text
+                  <textarea
+                    dir="auto"
+                    rows={7}
+                    required
+                    value={edited}
+                    onChange={(e) => setEdited(e.target.value)}
+                  />
+                </label>
+                <p>
+                  Save one unique paragraph as a new Word version. The original
+                  stays unchanged.
+                </p>
+              </>
+            )}
             {modal === "create" && (
               <div className="columns">
                 <div>
@@ -1207,7 +1296,8 @@ function App() {
             {modal === "skill" && skill && (
               <>
                 <p>
-                  Reader · v{skill.version} · Temperature {Number(skill.temperature.toFixed(3))} ·{" "}
+                  Reader · v{skill.version} · Temperature{" "}
+                  {Number(skill.temperature.toFixed(3))} ·{" "}
                   {skill.max_output_tokens} tokens
                 </p>
                 <pre dir="auto">{skill.prompt}</pre>
@@ -1224,6 +1314,9 @@ function App() {
             )}
             {modal === "settings" && (
               <>
+                {preferences.appearance}
+                {preferences.library}
+                <h3>{current ? "Job preferences" : "Cloud provider"}</h3>
                 {current && (
                   <label>
                     Translation skill
@@ -1295,8 +1388,10 @@ function App() {
                 )}
                 <p>
                   <LockKeyhole /> Cloud translation is off for new jobs. Local
-                  editing uses fixed commands. Local model inference is not
-                  connected yet.
+                  editing uses fixed commands.{" "}
+                  {ws.local
+                    ? "Offline Reader enabled. The model is verified on first use."
+                    : "Local inference is not enabled in this build."}
                 </p>
               </>
             )}
@@ -1316,10 +1411,19 @@ function App() {
                 </button>
               )}
               {modal !== "import" && (
-                <button className="primary" disabled={busy} value="docx">
+                <button
+                  className="primary"
+                  disabled={
+                    busy ||
+                    (modal === "manual" &&
+                      edited.trim() === paragraphs[paragraph])
+                  }
+                  value="docx"
+                >
                   {
                     {
                       create: "Save template",
+                      manual: "Save changes",
                       use: "Create Word draft",
                       upload: "Choose file",
                       skill: files["skill.toml"] ? "Install skill" : "Done",

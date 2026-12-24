@@ -17,3 +17,6 @@ cl-check = { path = "../cl-check" }
 cl-craft = { path = "../cl-craft" }
 cl-llm = { path = "../cl-llm" }
 cl-models = { path = "../cl-models" }
+
+[features]
+local = ["cl-llm/local"]

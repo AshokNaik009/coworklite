@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 pub struct Engine {
@@ -18,6 +19,25 @@ pub struct Engine {
     base: PathBuf,
     bin: PathBuf,
     pending: Option<(String, String, String, Edit)>,
+    #[cfg(feature = "local")]
+    active_model: Option<String>,
+}
+
+static STOPPED: AtomicBool = AtomicBool::new(false);
+pub fn shutdown() {
+    stop();
+    #[cfg(feature = "local")]
+    cl_llm::local::shutdown();
+}
+pub fn stop() {
+    STOPPED.store(true, Ordering::Release);
+    #[cfg(feature = "local")]
+    cl_llm::local::cancel();
+}
+
+#[cfg(feature = "local")]
+pub fn load_verified(dir: &Path, role: &str) -> Result<String> {
+    cl_llm::local::load(role, cl_models::weight(dir, role)?)
 }
 
 enum Edit {
@@ -29,6 +49,42 @@ enum Edit {
 
 fn id() -> String {
     Uuid::now_v7().to_string()
+}
+
+// Resolve the labelled code, never a bare prefix that might also occur in prose.
+fn reference(body: &str, phrase: &str, to: &str) -> Result<Option<(String, String)>> {
+    let pattern = Regex::new(
+        r"(?i)^(?:the\s+)?(?:reference|rerence|refrence|referance|ref)(?:\s+(?:number|no\.?|code|prefix))?(?:\s+(?:(?:from|ro|to)\s+)?([a-z0-9_-]+))?$",
+    )?;
+    let Some(parts) = pattern.captures(phrase) else {
+        return Ok(None);
+    };
+    let label = Regex::new(
+        r"(?im)^\s*(?:reference|ref)(?:\s+(?:number|no\.?|code))?\s*[:#]\s*([a-z0-9_-]+)",
+    )?;
+    let mut codes = label.captures_iter(body);
+    let code = codes
+        .next()
+        .ok_or("No labelled reference. Use Replace OLD with NEW.")?[1]
+        .to_string();
+    if codes.any(|c| c[1] != code) || !Regex::new(r"^[A-Za-z0-9_-]+$")?.is_match(to) {
+        return Err("Specify a single reference with Replace OLD with NEW.".into());
+    }
+    let old = parts.get(1).map_or(code.as_str(), |m| m.as_str());
+    let suffix = code.get(old.len()..).ok_or("Reference does not match")?;
+    if !code[..old.len()].eq_ignore_ascii_case(old)
+        || (!suffix.is_empty() && !suffix.starts_with(['-', '_']))
+    {
+        return Err("Reference does not match. Check the prefix or enter the full code.".into());
+    }
+    let token = Regex::new(&format!(
+        r"(?m)(?:^|[^a-zA-Z0-9_-]){}(?:$|[^a-zA-Z0-9_-])",
+        regex::escape(&code)
+    ))?;
+    if token.find_iter(body).count() != body.matches(&code).count() {
+        return Err("Reference overlaps another code. Use manual edit.".into());
+    }
+    Ok(Some((code.clone(), format!("{to}{suffix}"))))
 }
 
 fn digest(bytes: &[u8]) -> Result<String> {
@@ -98,7 +154,20 @@ impl Engine {
             base,
             bin: bin.canonicalize()?,
             pending: None,
+            #[cfg(feature = "local")]
+            active_model: None,
         })
+    }
+
+    #[cfg(feature = "local")]
+    fn ensure_loaded(&mut self, role: &str) -> Result<()> {
+        if self.active_model.as_deref() != Some(role) {
+            self.active_model = None;
+            let dir = cl_models::directory(&self.base);
+            load_verified(&dir, role)?;
+            self.active_model = Some(role.into());
+        }
+        Ok(())
     }
 
     fn root(&self, job: &Job) -> Result<PathBuf> {
@@ -218,7 +287,7 @@ impl Engine {
             if self.root(job)?.join("intake.docx").exists() {
                 return Err("Only template drafts support translation in this build. Imported Word parts must be preserved.".into());
             }
-            if !job.cloud {
+            if !job.cloud && !cfg!(feature = "local") {
                 return Err(
                     "Translation needs an enabled provider for this job. No text has been sent."
                         .into(),
@@ -229,12 +298,19 @@ impl Engine {
                 format!(
                     "Translate {} paragraphs to Arabic with {}. The English version will be retained.",
                     job.body.lines().filter(|l| !l.is_empty()).count(),
-                    cl_llm::PROVIDER
+                    if job.cloud {
+                        cl_llm::PROVIDER
+                    } else {
+                        "the local Reader (draft quality)"
+                    }
                 ),
             )
         } else if let Some(m) = replace.captures(request) {
             let mut from = m[1].trim_matches(['"', '“', '”']).to_owned();
-            let to = m[2].trim_matches(['"', '“', '”']).to_owned();
+            let mut to = m[2].trim_matches(['"', '“', '”']).to_owned();
+            if let Some(pair) = reference(&job.body, &from, &to)? {
+                (from, to) = pair;
+            }
             if from.eq_ignore_ascii_case("the rent") || from.eq_ignore_ascii_case("rent") {
                 let money = Regex::new(r"AED\s+[0-9][0-9,.]*[0-9]")?;
                 let matches: Vec<_> = money.find_iter(&job.body).collect();
@@ -315,6 +391,7 @@ impl Engine {
         job.previous = Some(job.revision.clone());
         job.revision = id();
         let output = root.join(format!("{}.docx", job.revision));
+        STOPPED.store(false, Ordering::Release);
         let action = match &edit {
             Edit::Replace(a, b) => {
                 job.body = job.body.replace(a, b);
@@ -326,8 +403,12 @@ impl Engine {
                 WordAction::Rewrite(a, b)
             }
             Edit::Translate => {
-                if !job.cloud || job.model.is_empty() {
+                if job.cloud && job.model.is_empty() {
                     return Err("No active translation provider".into());
+                }
+                #[cfg(feature = "local")]
+                if !job.cloud {
+                    self.ensure_loaded("reader")?;
                 }
                 let skill: Skill = serde_json::from_value(self.library_item("skill", &job.skill)?)?;
                 let mut translated = Vec::new();
@@ -337,12 +418,19 @@ impl Engine {
                         translated.push(String::new());
                         continue;
                     }
-                    let target = cl_llm::translate(&job.model, &skill, text)
-                        .map_err(|e| format!("Paragraph {}: {e}", index + 1))?;
+                    if STOPPED.load(Ordering::Acquire) {
+                        return Err("Translation cancelled. The draft is unchanged.".into());
+                    }
+                    let target =
+                        cl_llm::translate(job.cloud.then_some(job.model.as_str()), &skill, text)
+                            .map_err(|e| format!("Paragraph {}: {e}", index + 1))?;
                     translated.push(format!(
                         "{}{target}",
                         &line[..line.len() - line.trim_start_matches('#').trim_start().len()]
                     ));
+                }
+                if STOPPED.load(Ordering::Acquire) {
+                    return Err("Translation cancelled. The draft is unchanged.".into());
                 }
                 job.source = std::mem::replace(&mut job.body, translated.join("\n"));
                 job.status = "review".into();
@@ -379,7 +467,7 @@ impl Engine {
         match cmd {
             "job_list" => {
                 return Ok(
-                    json!({"jobs":self.store.list("job")?,"templates":self.store.list("template")?,"skills":self.store.list("skill")?,"provider":cl_llm::PROVIDER}),
+                    json!({"jobs":self.store.list("job")?,"templates":self.store.list("template")?,"skills":self.store.list("skill")?,"provider":cl_llm::PROVIDER,"local":cfg!(feature="local")}),
                 );
             }
             "template_create" => {
@@ -404,12 +492,55 @@ impl Engine {
                 cl_llm::delete_key()?;
                 return Ok(Value::Null);
             }
+            "model_verify" => {
+                let role = field(&data, "role")?;
+                #[cfg(feature = "local")]
+                if role == "reader" {
+                    self.active_model = None;
+                    self.ensure_loaded(role)?;
+                    return Ok(json!("Ready"));
+                }
+                cl_models::weight(&cl_models::directory(&self.base), role)?;
+                return Ok(json!("Verified"));
+            }
             "model_status" => return Ok(json!({"hint":cl_llm::hint()})),
             _ => (),
         }
         let mut job = self.store.job(field(&data, "id")?)?;
         match cmd {
             "job_get" => Ok(json!(job)),
+            "manual_edit" => {
+                if data["revision"] != job.revision {
+                    return Err("Draft changed. Reopen the latest version.".into());
+                }
+                let index = data["index"].as_u64().ok_or("Choose a paragraph")?;
+                let line = job
+                    .body
+                    .lines()
+                    .nth(usize::try_from(index)?)
+                    .ok_or("Paragraph not found")?;
+                let from = line
+                    .strip_prefix("## ")
+                    .or_else(|| line.strip_prefix("# "))
+                    .unwrap_or(line)
+                    .trim();
+                let to = field(&data, "text")?;
+                if from.is_empty() || job.body.matches(from).count() != 1 {
+                    return Err(
+                        "Repeated paragraph. Use Replace to change every occurrence.".into(),
+                    );
+                }
+                if to == from || to.len() > 16384 || to.contains(['\r', '\n']) {
+                    return Err("Enter one changed paragraph up to 16 KiB.".into());
+                }
+                self.pending = Some((
+                    job.id.clone(),
+                    job.revision.clone(),
+                    format!("Manual edit: paragraph {}", index + 1),
+                    Edit::Replace(from.into(), to.into()),
+                ));
+                self.apply(job, true)
+            }
             "job_settings" => {
                 let skill = field(&data, "skill")?;
                 self.library_item("skill", skill)?;
@@ -478,5 +609,23 @@ impl Engine {
             }
             _ => Err("Unsupported command".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    #[test]
+    fn preserves_reference_suffix_and_unrelated_text() {
+        let body = "Reference: DXB-2026-014\nAirport DXB\nDraft DXB-2026-014";
+        let (old, new) = reference(body, "the rerence number ro DXB", "SSE")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            body.replace(&old, &new),
+            "Reference: SSE-2026-014\nAirport DXB\nDraft SSE-2026-014"
+        );
+        assert!(reference(body, "reference number from D", "SSE").is_err());
+        assert!(reference(&format!("{body}\nReference: ABC-99"), "reference", "SSE").is_err());
     }
 }
