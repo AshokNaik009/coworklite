@@ -1,0 +1,36 @@
+name: M0 Craft smoke tests
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        editor:
+          - name: wordcraft
+            revision: 74b7edf4d8824a7ea9566491214184f06304f385
+          - name: gridcraft
+            revision: 75bd528a468fd42a1ad2855fd82a1d691c35bcec
+          - name: deckcraft
+            revision: d188f9f875820488b7f6bf67b1f32e23b11fd184
+    name: ${{ matrix.editor.name }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: storytold/${{ matrix.editor.name }}
+          ref: ${{ matrix.editor.revision }}
+          path: .m0/source
+          persist-credentials: false
+      - run: rustc --version
+      - run: cargo build --locked --manifest-path .m0/source/Cargo.toml --target-dir .m0/target -p ${{ matrix.editor.name }}-cli
+      - run: cargo run --locked -p cl-bench -- .m0/target/debug ${{ matrix.editor.name }}
