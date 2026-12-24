@@ -188,6 +188,14 @@ impl Snapshot {
             .ok_or_else(|| "No Word paragraphs".into())
     }
 
+    pub fn expect_paragraphs(&mut self, lines: Vec<String>) -> Result<()> {
+        self.parts
+            .get_mut("word/document.xml")
+            .ok_or("Missing document body")?
+            .text = lines;
+        Ok(())
+    }
+
     pub fn changes(&self, other: &Self) -> Vec<String> {
         let mut changes = Vec::new();
         if self.images != other.images {

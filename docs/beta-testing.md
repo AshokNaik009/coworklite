@@ -1,6 +1,6 @@
 # Cowork Lite · product review
 
-[Watch the captioned walkthrough](demo/editor-preview.mp4) · [Build instructions](../README.md)
+[Watch the captioned walkthrough](demo/direct-editing.mp4) · [Build instructions](../README.md)
 
 The goal of this session is to find out whether an office can produce a
 reusable Word draft, verify a change and recover from a mistake. Use only
@@ -27,7 +27,7 @@ cloud translation and installer behaviour are not demonstrated.
 | [Import a skill](demo/07-import.png) | Copy the [three example files](examples/skills/uae-lease-clause/). Change `id` to `office-tenancy` and `title` to `Office tenancy terminology`. Select all three together and review the instructions. |
 | [Reuse the skill](demo/08-skills.png) | Install, restart the app, reopen the job and select the new skill under **Skill**. Leave cloud use off. |
 | [Settings](demo/09-settings.png) | Switch to Dark and reopen the application. Confirm the theme persists. An empty model folder shows download controls; existing files show Verify. |
-| [Manual edit](demo/10-manual.png) | Choose Edit text. Change the location in the reference paragraph, save and inspect the rendered file. |
+| [Manual edit](demo/10-manual.png) | Click Edit document or the page preview. Change the location and the parties paragraph. Save both together and inspect the rendered file. |
 | [Reference plan](demo/11-reference.png) | Ask to change the reference prefix from DXB to SSE. Both codes should be listed, with the original suffix. |
 | [Check the result](demo/12-dark.png) | Verify both codes and the manually edited location. Undo should restore DXB without undoing the earlier location edit. |
 

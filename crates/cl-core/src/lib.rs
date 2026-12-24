@@ -41,6 +41,7 @@ pub fn load_verified(dir: &Path, role: &str) -> Result<String> {
 }
 
 enum Edit {
+    Manual(Vec<String>),
     Replace(String, String),
     Format(Vec<String>, u8),
     Rewrite(String, String),
@@ -392,7 +393,37 @@ impl Engine {
         job.revision = id();
         let output = root.join(format!("{}.docx", job.revision));
         STOPPED.store(false, Ordering::Release);
+        let mut expected = None;
+        let before;
         let action = match &edit {
+            Edit::Manual(lines) => {
+                let mut package = snapshot(&read(&input)?, "word/document.xml")?;
+                before = package.paragraphs()?.to_vec();
+                let old: Vec<_> = job.body.split('\n').collect();
+                if old.len() != lines.len() || before.len() != lines.len() {
+                    return Err(
+                        "The document layout does not match the editor. No changes saved.".into(),
+                    );
+                }
+                let mut body = Vec::new();
+                for ((original, actual), new) in old.iter().zip(&before).zip(lines) {
+                    if new.contains('\r') || (!job.source.is_empty() && new.contains('\n')) {
+                        return Err("Keep translated paragraphs aligned with their source.".into());
+                    }
+                    let marker = original
+                        .strip_suffix(actual)
+                        .ok_or("Cannot safely match this paragraph to the Word file.")?;
+                    body.push(format!("{marker}{new}"));
+                }
+                if lines == &before {
+                    return Err("No changes to save.".into());
+                }
+                job.body = body.join("\n");
+                package
+                    .expect_paragraphs(lines.join("\n").split('\n').map(String::from).collect())?;
+                expected = Some(package);
+                WordAction::Manual(&before, lines)
+            }
             Edit::Replace(a, b) => {
                 job.body = job.body.replace(a, b);
                 WordAction::Replace(a, b)
@@ -443,6 +474,16 @@ impl Engine {
             Some(input.as_path())
         };
         word(&self.bin, &root, source, action, Some(&output))?;
+        if let Some(expected) = expected {
+            let changes = expected.changes(&snapshot(&read(&output)?, "word/document.xml")?);
+            if !changes.is_empty() {
+                return Err(format!(
+                    "Word save did not match your edits. Previous version retained: {}",
+                    changes.join("; ")
+                )
+                .into());
+            }
+        }
         if !job.source.is_empty() {
             job.findings.clear();
             for (i, (src, tgt)) in job.source.lines().zip(job.body.lines()).enumerate() {
@@ -509,35 +550,24 @@ impl Engine {
         let mut job = self.store.job(field(&data, "id")?)?;
         match cmd {
             "job_get" => Ok(json!(job)),
+            "manual_get" => {
+                if data["revision"] != job.revision {
+                    return Err("Draft changed. Reopen the latest version.".into());
+                }
+                Ok(json!(
+                    snapshot(&read(&self.path(&job)?)?, "word/document.xml")?.paragraphs()?
+                ))
+            }
             "manual_edit" => {
                 if data["revision"] != job.revision {
                     return Err("Draft changed. Reopen the latest version.".into());
                 }
-                let index = data["index"].as_u64().ok_or("Choose a paragraph")?;
-                let line = job
-                    .body
-                    .lines()
-                    .nth(usize::try_from(index)?)
-                    .ok_or("Paragraph not found")?;
-                let from = line
-                    .strip_prefix("## ")
-                    .or_else(|| line.strip_prefix("# "))
-                    .unwrap_or(line)
-                    .trim();
-                let to = field(&data, "text")?;
-                if from.is_empty() || job.body.matches(from).count() != 1 {
-                    return Err(
-                        "Repeated paragraph. Use Replace to change every occurrence.".into(),
-                    );
-                }
-                if to == from || to.len() > 16384 || to.contains(['\r', '\n']) {
-                    return Err("Enter one changed paragraph up to 16 KiB.".into());
-                }
+                let lines: Vec<String> = serde_json::from_value(data["lines"].clone())?;
                 self.pending = Some((
                     job.id.clone(),
                     job.revision.clone(),
-                    format!("Manual edit: paragraph {}", index + 1),
-                    Edit::Replace(from.into(), to.into()),
+                    "Edited document manually".into(),
+                    Edit::Manual(lines),
                 ));
                 self.apply(job, true)
             }
@@ -613,8 +643,38 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod reference_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the pinned WordCraft CLI in CL_TEST_CRAFT"]
+    fn manual_save_targets_repeated_text_and_preserves_import() -> Result<()> {
+        let bin = std::env::var_os("CL_TEST_CRAFT").ok_or("Set CL_TEST_CRAFT")?;
+        let base = std::env::temp_dir().join(id());
+        let mut engine = Engine::open(&base, Path::new(&bin))?;
+        let template = engine.call(
+            "template_create",
+            json!({"title":"Repeat","body":"{{name}}\n{{name}}\nFinal line"}),
+            None,
+        )?;
+        let draft = engine.call(
+            "job_create",
+            json!({"title":"First","template":template["id"],"values":{"name":"Example"}}),
+            None,
+        )?;
+        let path = base.join("Example.docx");
+        engine.call("job_export", json!({"id":draft["id"]}), Some(&path))?;
+        let original = read(&path)?;
+        let job = engine.call("document_add", json!({"title":"Copy"}), Some(&path))?;
+        let change = json!({"id":job["id"],"revision":job["revision"],"lines":["Example","Second","Final line\nNew clause"]});
+        let updated = engine.call("manual_edit", change.clone(), None)?;
+        assert_eq!(updated["body"], "Example\nSecond\nFinal line\nNew clause");
+        assert!(engine.call("manual_edit", change, None).is_err());
+        let restored = engine.call("run_undo", json!({"id":job["id"]}), None)?;
+        assert_eq!(restored["revision"], job["revision"]);
+        assert_eq!(read(&path)?, original);
+        Ok(())
+    }
     #[test]
     fn preserves_reference_suffix_and_unrelated_text() {
         let body = "Reference: DXB-2026-014\nAirport DXB\nDraft DXB-2026-014";

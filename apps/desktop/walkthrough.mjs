@@ -204,13 +204,19 @@ try {
   await click("Marina lease");
   await page.locator("img.doc").waitFor();
   assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
-  await click("Edit text");
-  await page.locator("select").selectOption("1");
+  await click("Edit document");
   await page
-    .locator("form textarea")
+    .getByLabel("Paragraph 2",{exact:true})
     .fill("Reference: DXB-2026-014 | Dubai Marina, UAE");
+  const parties = page.getByLabel("Paragraph 5", { exact: true });
+  await parties.evaluate((field) => {
+    field.focus();
+    field.setSelectionRange(field.value.length, field.value.length);
+  });
+  await parties.pressSequentially(" Both parties agree.", { delay: 65 });
+  await page.locator(".editScroll").evaluate((pane) => pane.scrollTop = 0);
   await caption(
-    "13   /   Edit a paragraph yourself. Save a new version without using an AI model.",
+    "13   /   Type directly in the document. Save all your changes together without AI.",
   );
   await capture("10-manual");
   await click("Save changes");
@@ -219,6 +225,7 @@ try {
     requests.find((r) => r.cmd === "manual_edit").value.body,
     /Dubai Marina, UAE/,
   );
+  assert.match(requests.find(r=>r.cmd==="manual_edit").value.body,/Tenant\)\. Both parties agree\./);
   await page
     .locator(".compose textarea")
     .fill("change the rerence number ro DXB to SSE");

@@ -26,6 +26,7 @@ import {
   Moon,
   Sun,
   PanelLeft,
+  Pencil,
   Plus,
   Search,
   Settings2,
@@ -42,6 +43,7 @@ import "@fontsource/space-mono/latin-400.css";
 import "@fontsource-variable/noto-sans-arabic";
 import "./style.css";
 import "./theme.css";
+import { DocumentEditor } from "./DocumentEditor";
 import { usePreferences } from "./preferences";
 import { fieldNames, fillPreview, skillFiles } from "./fields";
 
@@ -91,7 +93,6 @@ type Workspace = {
 };
 type Panel = "templates" | "skills" | "jobs" | "editor";
 type Modal =
-  | "manual"
   | "create"
   | "use"
   | "import"
@@ -191,8 +192,7 @@ function App() {
     local: false,
   });
   const [panel, setPanel] = useState<Panel>("templates");
-  const [paragraph, setParagraph] = useState(0);
-  const [edited, setEdited] = useState("");
+  const [editing, setEditing] = useState(false);
   const [modal, setModal] = useState<Modal>("");
   const [arabic, setArabic] = useState(false);
   const [busy, setBusy] = useState(false),
@@ -203,13 +203,6 @@ function App() {
   const [selected, setSelected] = useState<Template>(),
     [skill, setSkill] = useState<Skill>(),
     [job, setJob] = useState<Job>();
-  const paragraphs = (job?.body || "")
-    .split("\n")
-    .map((line) => line.replace(/^#{1,2} /, "").trim());
-  const chooseParagraph = (i: number) => {
-    setParagraph(i);
-    setEdited(paragraphs[i] || "");
-  };
   const [draft, setDraft] = useState(""),
     [title, setTitle] = useState(""),
     [client, setClient] = useState(""),
@@ -394,7 +387,7 @@ function App() {
   );
   return (
     <div className={"app " + (collapsed ? "collapsed" : "")}>
-      <aside>
+      <aside inert={editing}>
         <div className="brand">
           <Mark />
           Cowork <em>Lite</em>
@@ -448,7 +441,7 @@ function App() {
           </button>
         </div>
       </aside>
-      <main>
+      <main inert={editing}>
         <header>
           <button
             aria-label="Toggle sidebar"
@@ -471,10 +464,20 @@ function App() {
               : t("On this computer", "على هذا الجهاز")}
           </span>
           {current ? (
-            <button className="primary" onClick={() => setModal("export")}>
-              <Download />
-              {t("Export", "تصدير")}
-            </button>
+            <>
+              <button
+                className="primary editDocument"
+                disabled={busy || !!plan}
+                onClick={() => setEditing(true)}
+              >
+                <Pencil />
+                {t("Edit document", "تعديل المستند")}
+              </button>
+              <button className="border" onClick={() => setModal("export")}>
+                <Download />
+                {t("Export", "تصدير")}
+              </button>
+            </>
           ) : (
             <button className="border" onClick={upload}>
               <Upload />
@@ -717,16 +720,6 @@ function App() {
                   {t("Review", "مراجعة")}
                 </button>
                 <div className="spacer" />
-                <button
-                  className="border"
-                  disabled={busy || !!plan || !current.body.trim()}
-                  onClick={() => {
-                    chooseParagraph(paragraphs.findIndex(Boolean));
-                    setModal("manual");
-                  }}
-                >
-                  {t("Edit text", "تعديل النص")}
-                </button>
                 {!review && (
                   <>
                     <button
@@ -798,6 +791,10 @@ function App() {
                   <img
                     alt="Word document preview"
                     className="doc"
+                    title={t("Click to edit document", "اضغط لتعديل المستند")}
+                    onClick={() => {
+                      if (!busy && !plan) setEditing(true);
+                    }}
                     style={{ width: zoom + "%" }}
                     src={preview}
                   />
@@ -972,12 +969,30 @@ function App() {
           </div>
         )}
       </main>
+      {editing && current && (
+        <DocumentEditor
+          job={current}
+          arabic={arabic}
+          onClose={() => setEditing(false)}
+          onSave={async (lines) => {
+            const updated = await call<Job>("manual_edit", {
+              id: current.id,
+              revision: current.revision,
+              lines,
+            });
+            setEditing(false);
+            await perform(async () => {
+              await saved(updated);
+              setNotice("Manual edits saved. Undo is available.");
+            });
+          }}
+        />
+      )}
       {modal && (
         <div
           className="overlay"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !busy && modal !== "manual")
-              close();
+            if (e.target === e.currentTarget && !busy) close();
           }}
         >
           <form
@@ -993,17 +1008,6 @@ function App() {
             onSubmit={(e) => {
               e.preventDefault();
               void perform(async () => {
-                if (modal === "manual" && current) {
-                  await saved(
-                    await call<Job>("manual_edit", {
-                      id: current.id,
-                      revision: current.revision,
-                      index: paragraph,
-                      text: edited,
-                    }),
-                  );
-                  setNotice("Manual edit saved. Undo is available.");
-                }
                 if (modal === "create") {
                   const tpl = await call<Template>("template_create", {
                     title,
@@ -1075,7 +1079,6 @@ function App() {
                 {
                   {
                     create: t("New template", "قالب جديد"),
-                    manual: t("Edit document text", "تعديل نص المستند"),
                     use: selected?.title,
                     upload: t("Open Word file", "فتح ملف وورد"),
                     import: t("Import skill", "استيراد مهارة"),
@@ -1097,40 +1100,6 @@ function App() {
                 <X />
               </button>
             </div>
-            {modal === "manual" && (
-              <>
-                <label>
-                  Paragraph
-                  <select
-                    value={paragraph}
-                    onChange={(e) => chooseParagraph(Number(e.target.value))}
-                  >
-                    {paragraphs.map(
-                      (s, i) =>
-                        s && (
-                          <option key={i} value={i}>
-                            {i + 1}. {s.slice(0, 52)}
-                          </option>
-                        ),
-                    )}
-                  </select>
-                </label>
-                <label>
-                  Text
-                  <textarea
-                    dir="auto"
-                    rows={7}
-                    required
-                    value={edited}
-                    onChange={(e) => setEdited(e.target.value)}
-                  />
-                </label>
-                <p>
-                  Save one unique paragraph as a new Word version. The original
-                  stays unchanged.
-                </p>
-              </>
-            )}
             {modal === "create" && (
               <div className="columns">
                 <div>
@@ -1411,19 +1380,10 @@ function App() {
                 </button>
               )}
               {modal !== "import" && (
-                <button
-                  className="primary"
-                  disabled={
-                    busy ||
-                    (modal === "manual" &&
-                      edited.trim() === paragraphs[paragraph])
-                  }
-                  value="docx"
-                >
+                <button className="primary" disabled={busy} value="docx">
                   {
                     {
                       create: "Save template",
-                      manual: "Save changes",
                       use: "Create Word draft",
                       upload: "Choose file",
                       skill: files["skill.toml"] ? "Install skill" : "Done",

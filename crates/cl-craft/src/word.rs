@@ -5,6 +5,7 @@ use std::path::Path;
 pub enum WordAction<'a> {
     Create(&'a str),
     Replace(&'a str, &'a str),
+    Manual(&'a [String], &'a [String]),
     Headings(Vec<String>, u8),
     Rewrite(&'a str, &'a str),
     Preview(u32),
@@ -65,6 +66,40 @@ pub fn word(
             if body.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)) {
                 calls.push(execute("select.all", json!({})));
                 calls.push(execute("para.rtl", json!({})));
+            }
+        }
+        WordAction::Manual(before, after) => {
+            // Edit from the bottom so inserted paragraphs cannot shift pending ranges.
+            for (block, (old, new)) in before.iter().zip(after).enumerate().rev() {
+                if old == new {
+                    continue;
+                }
+                let start = old
+                    .chars()
+                    .zip(new.chars())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(c, _)| c.len_utf8())
+                    .sum::<usize>();
+                let suffix = old[start..]
+                    .chars()
+                    .rev()
+                    .zip(new[start..].chars().rev())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(c, _)| c.len_utf8())
+                    .sum::<usize>();
+                let replacement = &new[start..new.len() - suffix];
+                calls.push(execute(
+                    "select.range",
+                    json!({
+                        "anchor":{"block":block,"off":start},
+                        "focus":{"block":block,"off":old.len()-suffix}
+                    }),
+                ));
+                if replacement.is_empty() {
+                    calls.push(execute("text.delete", json!({})));
+                } else {
+                    calls.push(("type_text", json!({"text":replacement,"paragraphs":true})));
+                }
             }
         }
         WordAction::Replace(find, replace) => calls.push(execute(

@@ -10,7 +10,7 @@ templates, import translation instructions, generate a real Word draft,
 preview a proposed edit, run it and undo it. No cloud key or local weights
 are needed for this workflow.
 
-[Watch the updated walkthrough](docs/demo/editor-preview.mp4) ·
+[Watch the updated walkthrough](docs/demo/direct-editing.mp4) ·
 [Beta test guide](docs/beta-testing.md) · [M0 test results](docs/m0-results.md) ·
 [Full product specification](SPEC.md)
 
@@ -93,9 +93,12 @@ data → Create Word draft. In the assistant, choose “Change the rent to
 AED 6,000”. Check the exact match, click **Run**, then **Undo last edit**.
 Use **Export** with a new filename. Saving over existing files is refused.
 
-**Manual editing:** choose **Edit text**, select a paragraph, change its text
-and choose **Save changes**. This edits one unique, nonempty paragraph at
-a time, not rich text. For repeated content use a chat plan, for example
+**Manual editing:** open a Word job and click **Edit document** next to
+**Export**, or click the page preview. Type directly into the page, including
+multiple paragraphs and repeated text. **Save changes** (Cmd/Ctrl+S) creates
+one version. **Back** lets you discard edits. This is a body-text editor,
+not a layout or rich-text editor. Translated paragraphs must stay aligned
+with the source. For a bulk change you can also use a chat plan, for example
 `Change the reference number from DXB to SSE`. Review both occurrences of
 `SSE-2026-014` before running it. Both workflows support Undo.
 
@@ -228,6 +231,7 @@ npm --prefix apps/desktop run build
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+CL_TEST_CRAFT="$PWD/apps/desktop/src-tauri/craft" cargo test -p cl-core manual_save -- --ignored
 npm --prefix apps/desktop run test
 ```
 

@@ -119,6 +119,7 @@ commands!(
     skill_import,
     chat_send,
     manual_edit,
+    manual_get,
     chat_decide,
     run_undo,
     provider_save_key,
