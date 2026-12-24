@@ -204,9 +204,9 @@ try {
   await click("Marina lease");
   await page.locator("img.doc").waitFor();
   assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
-  await click("Edit document");
+  await click("Quick text edit");
   await page
-    .getByLabel("Paragraph 2",{exact:true})
+    .getByLabel("Paragraph 2", { exact: true })
     .fill("Reference: DXB-2026-014 | Dubai Marina, UAE");
   const parties = page.getByLabel("Paragraph 5", { exact: true });
   await parties.evaluate((field) => {
@@ -214,7 +214,7 @@ try {
     field.setSelectionRange(field.value.length, field.value.length);
   });
   await parties.pressSequentially(" Both parties agree.", { delay: 65 });
-  await page.locator(".editScroll").evaluate((pane) => pane.scrollTop = 0);
+  await page.locator(".editScroll").evaluate((pane) => (pane.scrollTop = 0));
   await caption(
     "13   /   Type directly in the document. Save all your changes together without AI.",
   );
@@ -225,10 +225,13 @@ try {
     requests.find((r) => r.cmd === "manual_edit").value.body,
     /Dubai Marina, UAE/,
   );
-  assert.match(requests.find(r=>r.cmd==="manual_edit").value.body,/Tenant\)\. Both parties agree\./);
+  assert.match(
+    requests.find((r) => r.cmd === "manual_edit").value.body,
+    /Tenant\)\. Both parties agree\./,
+  );
   await page
     .locator(".compose textarea")
-    .fill("change the rerence number ro DXB to SSE");
+    .fill("Change the reference number from DXB to SSE");
   await click("Send");
   await page.getByText("Proposed changes").waitFor();
   await caption(
@@ -236,7 +239,7 @@ try {
   );
   await capture("11-reference");
   await click("Run");
-  await page.getByText("New version saved",{exact:true}).waitFor();
+  await page.getByText("New version saved", { exact: true }).waitFor();
   await page.locator("img.doc").waitFor();
   assert.equal(
     requests
@@ -247,6 +250,80 @@ try {
   );
   await page.waitForTimeout(3900);
   await capture("12-dark");
+  await caption(
+    "15   /   Open in WordCraft launches the full editor. On Mac, the microphone drafts text for review before Send.",
+  );
+  await page.getByRole("button", { name: "Dictate on device" }).hover();
+  await capture("13-native-controls");
+  await click("Light mode");
+  await click("Guide");
+  await caption(
+    "16   /   Guide explains which model to get and how to give clear instructions.",
+  );
+  await capture("14-guide");
+  await page.getByText("Open model settings").scrollIntoViewIfNeeded();
+  await page.waitForTimeout(2400);
+  await click("Open model settings");
+  await page.getByText("Optional Doer").waitFor();
+  await caption(
+    "17   /   Download Reader first. Use Verify in a local build to check that it runs.",
+  );
+  await page.waitForTimeout(2800);
+  await click("Cancel");
+  await click("Try a sample lease");
+  await caption(
+    "18   /   Start with fictional data. The practice job needs no model or API key.",
+  );
+  await click("Create Word draft");
+  await page.locator("img.doc").waitFor();
+  await page.waitForTimeout(1800);
+  await click("Templates");
+  await caption(
+    "Open Office file   /   Reopen the exported DOCX. The app works on a copy, not the original.",
+  );
+  await click("Open Office file");
+  await page.locator("img.doc").waitFor();
+  assert.equal(
+    requests.find((r) => r.cmd === "document_add").value.title,
+    "Export",
+  );
+  await capture("19-import-docx");
+  await click("Templates");
+  for (const [type, app, shot] of [
+    ["Spreadsheet", "GridCraft", "15-workbook"],
+    ["Presentation", "DeckCraft", "16-slides"],
+  ]) {
+    await click(type);
+    await click("Create file");
+    await page.getByText(`Open in ${app}`, { exact: true }).waitFor();
+    await caption(
+      `${app}   /   Open the working copy in the desktop editor. Save and quit to review the changes here.`,
+    );
+    await capture(shot);
+    await click("Templates");
+  }
+  await click("Jobs");
+  await click("Delete job: Practice lease");
+  await caption(
+    "19   /   Delete a practice job without losing the source or revision history.",
+  );
+  await capture("17-delete");
+  await click("Move to Trash");
+  await page.getByText("Job moved to Trash").waitFor();
+  await click("Trash");
+  await page.getByRole("button", { name: "Restore", exact: true }).waitFor();
+  await caption("20   /   Jobs → Trash → Restore brings the same job back.");
+  await capture("18-restore");
+  await click("Restore");
+  await page.getByText("Job restored").waitFor();
+  await click("All jobs");
+  await page
+    .getByRole("button", { name: "Delete job: Practice lease" })
+    .waitFor();
+  await caption(
+    "Cowork Lite   /   Synthetic demo. A sworn translator must review the final document.",
+  );
+  await page.waitForTimeout(2600);
 } catch (error) {
   console.error((await page.locator("body").innerText()).slice(-400));
   throw error;
@@ -270,5 +347,5 @@ execFileSync(process.env.FFMPEG || "ffmpeg", [
   "yuv420p",
   "-movflags",
   "+faststart",
-  process.env.DEMO_FILE || "docs/demo/cowork-lite.mp4",
+  process.env.DEMO_FILE || "docs/demo/cowork-lite-walkthrough.mp4",
 ]);

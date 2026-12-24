@@ -14,7 +14,7 @@ impl Store {
           CREATE TABLE library(kind TEXT NOT NULL, id TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(kind,id));
           CREATE TABLE draft(job_id TEXT PRIMARY KEY REFERENCES job(id) ON DELETE CASCADE, content TEXT NOT NULL);
           CREATE TABLE revision(id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES job(id), content TEXT NOT NULL, sha256 TEXT NOT NULL);
-        ")]).to_latest(&mut db)?;
+        "),M::up("ALTER TABLE draft ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0 CHECK(trashed IN (0,1))")]).to_latest(&mut db)?;
         db.execute(
             "UPDATE segment SET state='pending' WHERE state='running'",
             [],
@@ -32,8 +32,8 @@ impl Store {
         Ok(())
     }
     pub fn list(&self, kind: &str) -> Result<Vec<Value>> {
-        let mut statement = self.0.prepare(if kind == "job" {
-            "SELECT content FROM draft WHERE ?1='job' ORDER BY rowid DESC"
+        let mut statement = self.0.prepare(if matches!(kind, "job" | "trash") {
+            "SELECT content FROM draft WHERE trashed=(?1='trash') ORDER BY rowid DESC"
         } else {
             "SELECT content FROM library WHERE kind=?1 ORDER BY rowid DESC"
         })?;
@@ -41,12 +41,23 @@ impl Store {
         rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
     }
     pub fn job(&self, id: &str) -> Result<Job> {
-        let raw: String =
-            self.0
-                .query_row("SELECT content FROM draft WHERE job_id=?1", [id], |r| {
-                    r.get(0)
-                })?;
+        let raw: String = self.0.query_row(
+            "SELECT content FROM draft WHERE job_id=?1 AND trashed=0",
+            [id],
+            |r| r.get(0),
+        )?;
         Ok(serde_json::from_str(&raw)?)
+    }
+    pub fn trash(&mut self, id: &str, revision: &str, deleted: bool) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let changed=tx.execute("UPDATE draft SET trashed=?1 WHERE job_id=?2 AND trashed<>?1 AND json_extract(content,'$.revision')=?3",params![deleted,id,revision])?;
+        if changed != 1 {
+            return Err("Job changed. Refresh the job list and try again.".into());
+        }
+        let action = if deleted { "job_delete" } else { "job_restore" };
+        tx.execute("INSERT INTO audit(at,actor,action,entity,entity_id) VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),'local-user',?1,'job',?2)",params![action,id])?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn version(&self, job: &str, id: &str) -> Result<(Job, String)> {
         let (raw, hash): (String, String) = self.0.query_row(

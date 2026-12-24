@@ -1,3 +1,132 @@
+.jobEntry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.jobEntry .listItem {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  margin: 7px 0;
+}
+.jobEntry .listItem:disabled {
+  opacity: 1;
+}
+button.deleteJob {
+  color: var(--alert);
+}
+button.deleteJob:hover {
+  background: #f5b9b2;
+  color: #7a0000;
+}
+.guideIntro {
+  background:
+    radial-gradient(ellipse at top right, #0055ff77, transparent 55%),
+    var(--navy);
+  border-radius: 16px;
+  color: #fafafa;
+  padding: 32px;
+}
+.guideIntro small {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  color: #85d69c;
+  letter-spacing: 1.5px;
+}
+.guideIntro h1 {
+  font-size: clamp(28px, 3vw, 42px);
+  font-weight: 450;
+  margin: 12px 0;
+}
+.guideIntro p {
+  max-width: 660px;
+  color: #d7dbe3;
+  margin: 0 0 20px;
+}
+.guideColumns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
+  gap: 20px;
+  margin-top: 20px;
+}
+.guideColumns article {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  padding: 24px;
+  border-radius: 16px;
+  min-width: 0;
+}
+.guideColumns h2 {
+  font-size: 21px;
+  font-weight: 500;
+  margin: 0 0 14px;
+}
+.guideColumns p,
+.guideColumns li {
+  line-height: 1.65;
+  color: var(--muted);
+  margin-bottom: 14px;
+}
+.guideColumns ol {
+  padding-inline-start: 22px;
+}
+.guideColumns li::marker,
+.guideColumns .runtime {
+  color: var(--green);
+  font-weight: 600;
+}
+.guideColumns code {
+  display: block;
+  background: var(--canvas);
+  padding: 10px 14px;
+  border-radius: 8px;
+  font:
+    13px/1.6 "Space Mono",
+    monospace;
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.guideColumns summary {
+  cursor: pointer;
+  margin: 20px 0 12px;
+  font-weight: 500;
+}
+.officeStart,
+.dictating {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.officeStart {
+  margin-top: 20px;
+}
+.officeStart button {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  font-size: 14px;
+}
+.officeStart button:hover {
+  background: var(--pale);
+}
+.dictating {
+  justify-content: space-between;
+  color: var(--green);
+  font-size: 12px;
+}
+.compose .row {
+  gap: 4px;
+}
+.compose .row button[aria-label="Finish dictation"] {
+  background: var(--mint);
+  color: var(--navy);
+}
+.guide button {
+  margin-top: 14px;
+}
 :root {
   color-scheme: light;
   --surface: #fff;

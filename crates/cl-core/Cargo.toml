@@ -20,3 +20,6 @@ cl-models = { path = "../cl-models" }
 
 [features]
 local = ["cl-llm/local"]
+
+[dev-dependencies]
+zip.workspace = true

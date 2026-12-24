@@ -181,6 +181,39 @@ pub fn snapshot(bytes: &[u8], main: &str) -> Result<Snapshot> {
 }
 
 impl Snapshot {
+    pub fn outline(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(book) = self.parts.get("xl/workbook.xml") {
+            lines.extend(book.text.iter().take(100).cloned());
+        } else {
+            let mut slides: Vec<_> = self
+                .parts
+                .iter()
+                .filter_map(|(key, part)| {
+                    let number = key
+                        .strip_prefix("ppt/slides/slide")?
+                        .strip_suffix(".xml")?
+                        .parse::<u32>()
+                        .ok()?;
+                    Some((number, part))
+                })
+                .collect();
+            slides.sort_by_key(|(n, _)| *n);
+            for (number, part) in slides.into_iter().take(100) {
+                let title = part
+                    .text
+                    .iter()
+                    .find(|s| !s.trim().is_empty())
+                    .map_or("", String::as_str);
+                lines.push(format!(
+                    "{number}. {}",
+                    title.chars().take(150).collect::<String>()
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
     pub fn paragraphs(&self) -> Result<&[String]> {
         self.parts
             .get("word/document.xml")

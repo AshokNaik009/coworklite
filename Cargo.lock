@@ -649,6 +649,7 @@ dependencies = [
  "sha2",
  "toml 0.9.8",
  "uuid",
+ "zip",
 ]
 
 [[package]]

@@ -1,4 +1,6 @@
 mod library;
+mod native;
+use native::OfficeFormat;
 
 use cl_craft::{WordAction, package::snapshot, word};
 use cl_store::Store;
@@ -19,6 +21,7 @@ pub struct Engine {
     base: PathBuf,
     bin: PathBuf,
     pending: Option<(String, String, String, Edit)>,
+    handoff: Option<native::Handoff>,
     #[cfg(feature = "local")]
     active_model: Option<String>,
 }
@@ -155,6 +158,7 @@ impl Engine {
             base,
             bin: bin.canonicalize()?,
             pending: None,
+            handoff: None,
             #[cfg(feature = "local")]
             active_model: None,
         })
@@ -180,7 +184,10 @@ impl Engine {
     }
 
     fn path(&self, job: &Job) -> Result<PathBuf> {
-        let path = self.root(job)?.join(format!("{}.docx", job.revision));
+        let extension = OfficeFormat::for_job(job)?.ext;
+        let path = self
+            .root(job)?
+            .join(format!("{}.{extension}", job.revision));
         if path.canonicalize()? != path {
             return Err("Invalid document path".into());
         }
@@ -221,7 +228,16 @@ impl Engine {
     fn create(&mut self, data: &Value, source: Option<&Path>) -> Result<Value> {
         let mut job = Job {
             id: id(),
-            title: field(data, "title")?.into(),
+            title: match source {
+                Some(path) if data["title"].as_str().unwrap_or_default().trim().is_empty() => path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Imported document")
+                    .chars()
+                    .take(100)
+                    .collect(),
+                _ => field(data, "title")?.into(),
+            },
             client: data["client"].as_str().unwrap_or_default().trim().into(),
             document: String::new(),
             body: String::new(),
@@ -238,24 +254,39 @@ impl Engine {
         if job.title.chars().count() > 100 || job.client.chars().count() > 100 {
             return Err("Use shorter job and client names.".into());
         }
-        job.document = format!("{}.docx", job.title);
+        let format = match source {
+            Some(path) => OfficeFormat::from_path(path)?,
+            None if data["blank"] == "xlsx" => OfficeFormat::from_path(Path::new("blank.xlsx"))?,
+            None if data["blank"] == "pptx" => OfficeFormat::from_path(Path::new("blank.pptx"))?,
+            None => OfficeFormat::from_path(Path::new("template.docx"))?,
+        };
+        job.document = format!("{}.{}", job.title, format.ext);
         let root = self.base.join(&job.id);
         fs::create_dir(&root)?;
-        let out = root.join(format!("{}.docx", job.revision));
+        let out = root.join(format!("{}.{}", job.revision, format.ext));
+        if source.is_none() && format.ext != "docx" {
+            cl_craft::blank(&self.bin, &root, &out)?;
+            let bytes = read(&out)?;
+            job.body = snapshot(&bytes, format.main)?.outline();
+            self.store.save(&job, &digest(&bytes)?, "job_create")?;
+            return Ok(json!(job));
+        }
         if let Some(source) = source {
             let bytes = read(source)?;
-            let intake = root.join("intake.docx");
+            let before = snapshot(&bytes, format.main)?;
+            job.body = if format.ext == "docx" {
+                before.paragraphs()?.join("\n")
+            } else {
+                before.outline()
+            };
+            // Opening a file must not require a lossless conversion through an editor.
+            let hash = digest(&bytes)?;
+            let intake = root.join(format!("intake.{}", format.ext));
             write_new(&intake, &bytes)?;
-            write_new(&root.join("intake.sha256"), digest(&bytes)?.as_bytes())?;
-            let before = snapshot(&bytes, "word/document.xml")?;
-            job.body = before.paragraphs()?.join("\n");
-            let copy = root.join("working.docx");
-            write_new(&copy, &bytes)?;
-            word(&self.bin, &root, Some(&copy), WordAction::Copy, Some(&out))?;
-            let changes = before.changes(&snapshot(&read(&out)?, "word/document.xml")?);
-            if !changes.is_empty() {
-                return Err(format!("CONTENT_LOSS: {}", changes.join("; ")).into());
-            }
+            write_new(&root.join("intake.sha256"), hash.as_bytes())?;
+            write_new(&out, &bytes)?;
+            self.store.save(&job, &hash, "job_create")?;
+            return Ok(json!(job));
         } else {
             let template: Template =
                 serde_json::from_value(self.library_item("template", field(data, "template")?)?)?;
@@ -389,6 +420,25 @@ impl Engine {
         }
         let root = self.root(&job)?;
         let input = self.path(&job)?;
+        if root.join("intake.docx").exists() && !matches!(edit, Edit::Manual(_)) {
+            let check = root.join(format!("check-{}.docx", id()));
+            word(
+                &self.bin,
+                &root,
+                Some(&input),
+                WordAction::Copy,
+                Some(&check),
+            )?;
+            let original = snapshot(&read(&input)?, "word/document.xml")?;
+            let changes = original.changes(&snapshot(&read(&check)?, "word/document.xml")?);
+            if !changes.is_empty() {
+                return Err(format!(
+                    "Edit stopped: WordCraft could not preserve the document. {}",
+                    changes.join("; ")
+                )
+                .into());
+            }
+        }
         job.previous = Some(job.revision.clone());
         job.revision = id();
         let output = root.join(format!("{}.docx", job.revision));
@@ -484,6 +534,16 @@ impl Engine {
                 .into());
             }
         }
+        Self::refresh_findings(&mut job)?;
+        job.messages.push(message("user", &request));
+        job.messages.push(message(
+            "assistant",
+            "Saved a new Word version. The previous file is available with Undo.",
+        ));
+        self.persist_new(&job, &output, "edit")
+    }
+
+    fn refresh_findings(job: &mut Job) -> Result<()> {
         if !job.source.is_empty() {
             job.findings.clear();
             for (i, (src, tgt)) in job.source.lines().zip(job.body.lines()).enumerate() {
@@ -496,12 +556,7 @@ impl Engine {
                 }
             }
         }
-        job.messages.push(message("user", &request));
-        job.messages.push(message(
-            "assistant",
-            "Saved a new Word version. The previous file is available with Undo.",
-        ));
-        self.persist_new(&job, &output, "edit")
+        Ok(())
     }
 
     pub fn call(&mut self, cmd: &str, data: Value, path: Option<&Path>) -> Result<Value> {
@@ -510,6 +565,19 @@ impl Engine {
                 return Ok(
                     json!({"jobs":self.store.list("job")?,"templates":self.store.list("template")?,"skills":self.store.list("skill")?,"provider":cl_llm::PROVIDER,"local":cfg!(feature="local")}),
                 );
+            }
+            "job_trash" => return Ok(json!(self.store.list("trash")?)),
+            "job_delete" | "job_restore" => {
+                let key = field(&data, "id")?;
+                if self.handoff.is_some() {
+                    return Err("Finish reviewing the desktop edit first.".into());
+                }
+                self.store
+                    .trash(key, field(&data, "revision")?, cmd == "job_delete")?;
+                if self.pending.as_ref().is_some_and(|(id, ..)| id == key) {
+                    self.pending = None;
+                }
+                return Ok(Value::Null);
             }
             "template_create" => {
                 let t = library::template(&data)?;
@@ -524,7 +592,9 @@ impl Engine {
                 return Ok(json!(s));
             }
             "job_create" => return self.create(&data, None),
-            "document_add" => return self.create(&data, Some(path.ok_or("Select a Word file")?)),
+            "document_add" => {
+                return self.create(&data, Some(path.ok_or("Select an Office file")?));
+            }
             "provider_save_key" => {
                 cl_llm::save_key(field(&data, "key")?)?;
                 return Ok(json!(cl_llm::hint()));
@@ -548,7 +618,14 @@ impl Engine {
             _ => (),
         }
         let mut job = self.store.job(field(&data, "id")?)?;
+        let format = OfficeFormat::for_job(&job)?;
+        if format.ext != "docx"
+            && !matches!(cmd, "job_get" | "native_decide" | "run_undo" | "job_export")
+        {
+            return Err(format!("Open in {} to edit this file.", format.editor).into());
+        }
         match cmd {
+            "native_decide" => self.accept_native(job, &data),
             "job_get" => Ok(json!(job)),
             "manual_get" => {
                 if data["revision"] != job.revision {
@@ -625,14 +702,14 @@ impl Engine {
                 let dest = path.ok_or("Choose an export location")?;
                 let input = self.path(&job)?;
                 let bytes = match dest.extension().and_then(|s| s.to_str()) {
-                    Some("pdf") => {
+                    Some("pdf") if format.ext == "docx" => {
                         let root = self.root(&job)?;
                         let pdf = root.join(format!("{}.pdf", id()));
                         word(&self.bin, &root, Some(&input), WordAction::Copy, Some(&pdf))?;
                         read(&pdf)?
                     }
-                    Some("docx") => read(&input)?,
-                    _ => return Err("Choose a new .docx or .pdf filename.".into()),
+                    Some(ext) if ext == format.ext => read(&input)?,
+                    _ => return Err(format!("Choose a new .{} filename.", format.ext).into()),
                 };
                 write_new(dest, &bytes)?;
                 Ok(Value::Null)

@@ -22,6 +22,11 @@ import {
   LayoutTemplate,
   LockKeyhole,
   Minus,
+  Mic,
+  Trash2,
+  RotateCcw,
+  Square,
+  ExternalLink,
   Monitor,
   Moon,
   Sun,
@@ -44,6 +49,7 @@ import "@fontsource-variable/noto-sans-arabic";
 import "./style.css";
 import "./theme.css";
 import { DocumentEditor } from "./DocumentEditor";
+import { Guide } from "./Guide";
 import { usePreferences } from "./preferences";
 import { fieldNames, fillPreview, skillFiles } from "./fields";
 
@@ -91,7 +97,7 @@ type Workspace = {
   provider: string;
   local: boolean;
 };
-type Panel = "templates" | "skills" | "jobs" | "editor";
+type Panel = "templates" | "skills" | "jobs" | "editor" | "guide";
 type Modal =
   | "create"
   | "use"
@@ -193,6 +199,15 @@ function App() {
   });
   const [panel, setPanel] = useState<Panel>("templates");
   const [editing, setEditing] = useState(false);
+  const [blank, setBlank] = useState("");
+  const [trash, setTrash] = useState<Job[]>();
+  const [deleting, setDeleting] = useState<Job>();
+  const jobs = trash ?? ws.jobs;
+  const [native, setNative] = useState<
+    { changes: string[] } | "waiting" | null
+  >(null);
+  const [listening, setListening] = useState(false);
+  const [speechArabic, setSpeechArabic] = useState(false);
   const [modal, setModal] = useState<Modal>("");
   const [arabic, setArabic] = useState(false);
   const [busy, setBusy] = useState(false),
@@ -225,6 +240,15 @@ function App() {
     chat = useRef<HTMLDivElement>(null);
   const t = (en: string, ar: string) => (arabic ? ar : en);
   const current = panel === "editor" ? job : undefined;
+  const extension = current?.document.split(".").pop() || "docx";
+  const editor =
+    extension === "xlsx"
+      ? "GridCraft"
+      : extension === "pptx"
+        ? "DeckCraft"
+        : "WordCraft";
+  const word = extension === "docx";
+  const sessionLocked = !!native || listening;
   const preferences = usePreferences(modal === "settings", ws.local);
   const visible = (text: string) =>
     text.toLowerCase().includes(search.toLowerCase());
@@ -256,7 +280,7 @@ function App() {
   }, [notice]);
   useEffect(() => {
     setPreview("");
-    if (!current || review) return;
+    if (!current || review || !word) return;
     let live = true;
     call<string>("preview_get", { id: current.id, page })
       .then((img) => {
@@ -268,7 +292,7 @@ function App() {
     return () => {
       live = false;
     };
-  }, [current?.revision, page, review]);
+  }, [current?.revision, page, review, word]);
   useEffect(() => {
     chat.current?.scrollTo(0, chat.current.scrollHeight);
   }, [plan, job]);
@@ -279,6 +303,7 @@ function App() {
     setFiles({});
   };
   const navigate = (next: Panel) => {
+    setTrash(undefined);
     setPanel(next);
     setSearch("");
     setError("");
@@ -298,6 +323,22 @@ function App() {
     open(j);
     await reload();
   };
+  const moveJob = (target: Job, restore = false) =>
+    perform(async () => {
+      await call(restore ? "job_restore" : "job_delete", {
+        id: target.id,
+        revision: target.revision,
+      });
+      setDeleting(undefined);
+      if (restore) setTrash(await call<Job[]>("job_trash"));
+      if (!restore && job?.id === target.id) setJob(undefined);
+      await reload();
+      setNotice(
+        restore
+          ? t("Job restored", "تمت استعادة المهمة")
+          : t("Job moved to Trash", "تم نقل المهمة إلى المهملات"),
+      );
+    });
   const start = (tpl: Template) => {
     setSelected(tpl);
     setValues({});
@@ -311,8 +352,11 @@ function App() {
     setDesc(tpl?.description || "");
     setModal("create");
   };
-  const upload = () => {
-    setTitle("");
+  const upload = () =>
+    perform(async () => saved(await call<Job>("document_add")));
+  const newOfficeFile = (format: "xlsx" | "pptx") => {
+    setBlank(format);
+    setTitle(format === "xlsx" ? "New workbook" : "New presentation");
     setClient("");
     setModal("upload");
   };
@@ -337,6 +381,58 @@ function App() {
       setPlan(r.description);
       setPrompt("");
     });
+  const launchNative = async () => {
+    if (!current || native || busy || plan || listening) return;
+    setError("");
+    setNative("waiting");
+    try {
+      const result = await call<{ changes: string[] } | null>("native_open", {
+        id: current.id,
+        revision: current.revision,
+      });
+      setNative(result);
+      if (!result) setNotice("Editor closed without saved changes.");
+    } catch (e) {
+      setNative(null);
+      setError(String(e));
+    }
+  };
+  const decideNative = (allow: boolean) =>
+    perform(async () => {
+      const updated = await call<Job>("native_decide", {
+        id: current?.id,
+        allow,
+      });
+      setNative(null);
+      if (allow) {
+        await saved(updated);
+        setNotice("Desktop changes saved. Undo is available.");
+      }
+    });
+  const dictate = async () => {
+    if (listening) {
+      try {
+        await call("voice_stop");
+      } catch (e) {
+        setError(String(e));
+      }
+      return;
+    }
+    setError("");
+    setListening(true);
+    try {
+      const transcript = await call<string>("voice_start", {
+        arabic: speechArabic,
+      });
+      setPrompt((old) =>
+        [old.trimEnd(), transcript.trim()].filter(Boolean).join(" "),
+      );
+    } catch (e) {
+      if (String(e) !== "Cancelled") setError(String(e));
+    } finally {
+      setListening(false);
+    }
+  };
   const decide = (allow: boolean) =>
     perform(async () => {
       setPlan("");
@@ -351,6 +447,7 @@ function App() {
     ["jobs", FolderOpen, t("Jobs", "المهام")],
     ["templates", LayoutTemplate, t("Templates", "القوالب")],
     ["skills", Layers3, t("Skills", "المهارات")],
+    ["guide", BookOpen, t("Guide", "الدليل")],
   ];
   const empty = (
     <div className="empty">
@@ -362,7 +459,9 @@ function App() {
       ? t("Document templates", "قوالب المستندات")
       : panel === "skills"
         ? t("Translation skills", "مهارات الترجمة")
-        : t("All jobs", "جميع المهام");
+        : trash
+          ? t("Trash", "المهملات")
+          : t("All jobs", "جميع المهام");
   const titleInput = (
     <>
       <label>
@@ -387,7 +486,7 @@ function App() {
   );
   return (
     <div className={"app " + (collapsed ? "collapsed" : "")}>
-      <aside inert={editing}>
+      <aside inert={editing || sessionLocked || !!deleting}>
         <div className="brand">
           <Mark />
           Cowork <em>Lite</em>
@@ -441,8 +540,8 @@ function App() {
           </button>
         </div>
       </aside>
-      <main inert={editing}>
-        <header>
+      <main inert={editing || !!native || !!deleting}>
+        <header inert={listening}>
           <button
             aria-label="Toggle sidebar"
             className="icon"
@@ -468,10 +567,10 @@ function App() {
               <button
                 className="primary editDocument"
                 disabled={busy || !!plan}
-                onClick={() => setEditing(true)}
+                onClick={launchNative}
               >
-                <Pencil />
-                {t("Edit document", "تعديل المستند")}
+                <ExternalLink />
+                {t(`Open in ${editor}`, `فتح في ${editor}`)}
               </button>
               <button className="border" onClick={() => setModal("export")}>
                 <Download />
@@ -479,13 +578,27 @@ function App() {
               </button>
             </>
           ) : (
-            <button className="border" onClick={upload}>
+            <button className="border" disabled={busy} onClick={upload}>
               <Upload />
-              {t("Open Word file", "فتح ملف وورد")}
+              {t("Open Office file", "فتح ملف أوفيس")}
             </button>
           )}
         </header>
-        {!current ? (
+        {panel === "guide" ? (
+          <Guide
+            local={ws.local}
+            settings={settings}
+            arabic={arabic}
+            practice={() => {
+              const lease = ws.templates.find((t) => t.id === "lease");
+              if (lease) {
+                start(lease);
+                setTitle("Practice lease");
+                setValues(example);
+              } else navigate("templates");
+            }}
+          />
+        ) : !current ? (
           <div className="scroll">
             <section className="library">
               {panel === "templates" && (
@@ -510,6 +623,22 @@ function App() {
                   </div>
                 </div>
               )}
+              {panel === "templates" && (
+                <div className="officeStart">
+                  <button disabled={busy} onClick={upload}>
+                    <FolderOpen />
+                    Open DOCX, XLSX or PPTX
+                  </button>
+                  <button onClick={() => newOfficeFile("xlsx")}>
+                    <Plus />
+                    Spreadsheet
+                  </button>
+                  <button onClick={() => newOfficeFile("pptx")}>
+                    <Plus />
+                    Presentation
+                  </button>
+                </div>
+              )}
               <div className="row sectionHead">
                 <h2>{heading}</h2>
                 <span className="count">
@@ -517,9 +646,28 @@ function App() {
                     ? ws.templates.length
                     : panel === "skills"
                       ? ws.skills.length
-                      : ws.jobs.length}
+                      : jobs.length}
                 </span>
                 <div className="spacer" />
+                {panel === "jobs" && (
+                  <button
+                    className="border"
+                    disabled={busy}
+                    onClick={() => {
+                      setSearch("");
+                      if (trash) setTrash(undefined);
+                      else
+                        void perform(async () =>
+                          setTrash(await call<Job[]>("job_trash")),
+                        );
+                    }}
+                  >
+                    {trash ? <FolderOpen /> : <Trash2 />}
+                    {trash
+                      ? t("All jobs", "جميع المهام")
+                      : t("Trash", "المهملات")}
+                  </button>
+                )}
                 <div className="search">
                   <Search />
                   <input
@@ -611,41 +759,68 @@ function App() {
               )}
               {panel === "jobs" && (
                 <>
-                  {ws.jobs
+                  {jobs
                     .filter((j) => visible(j.title + " " + j.client))
                     .map((j) => (
-                      <button
-                        className="listItem"
-                        key={j.id}
-                        onClick={() => open(j)}
-                      >
-                        <span className="tile">
-                          <FileText />
-                        </span>
-                        <div>
-                          <h3>{j.title}</h3>
-                          <p>{j.client || j.document}</p>
-                        </div>
-                        <div className="spacer" />
-                        <span className="pill">
-                          {j.status === "review" ? "Review" : "Draft"}
-                        </span>
-                        <ChevronRight />
-                      </button>
+                      <div className="jobEntry" key={j.id}>
+                        <button
+                          className="listItem"
+                          disabled={!!trash || busy}
+                          onClick={() => open(j)}
+                        >
+                          <span className="tile">
+                            <FileText />
+                          </span>
+                          <div>
+                            <h3>{j.title}</h3>
+                            <p>{j.client || j.document}</p>
+                          </div>
+                          <div className="spacer" />
+                          <span className="pill">
+                            {j.status === "review" ? "Review" : "Draft"}
+                          </span>
+                          {!trash && <ChevronRight />}
+                        </button>
+                        {trash ? (
+                          <button
+                            className="border"
+                            disabled={busy}
+                            onClick={() => moveJob(j, true)}
+                          >
+                            <RotateCcw />
+                            {t("Restore", "استعادة")}
+                          </button>
+                        ) : (
+                          <button
+                            className="deleteJob"
+                            disabled={busy}
+                            title={t("Delete job", "حذف المهمة")}
+                            aria-label={`${t("Delete job", "حذف المهمة")}: ${j.title}`}
+                            onClick={() => setDeleting(j)}
+                          >
+                            <Trash2 />
+                            {t("Delete", "حذف")}
+                          </button>
+                        )}
+                      </div>
                     ))}
-                  {!ws.jobs.length ? (
+                  {trash && !jobs.length ? (
+                    <div className="empty">
+                      {t("Trash is empty", "المهملات فارغة")}
+                    </div>
+                  ) : !jobs.length ? (
                     <div className="empty">
                       <FolderOpen />
                       <h3>{t("No jobs yet", "لا توجد مهام")}</h3>
                       <p>
                         {t(
-                          "Choose a template or open a Word file to begin.",
+                          "Choose a template or open an Office file to begin.",
                           "اختر قالباً أو افتح ملف وورد.",
                         )}
                       </p>
                     </div>
                   ) : (
-                    !ws.jobs.some((j) => visible(j.title + " " + j.client)) &&
+                    !jobs.some((j) => visible(j.title + " " + j.client)) &&
                     empty
                   )}
                 </>
@@ -703,9 +878,60 @@ function App() {
               )}
             </section>
           </div>
+        ) : !word ? (
+          <div className="scroll">
+            <section className="library">
+              <div className="guide">
+                <FileText />
+                <div>
+                  <h2>{current.document}</h2>
+                  <p>
+                    {extension === "xlsx"
+                      ? "Edit cells and formulas in GridCraft."
+                      : "Edit slides and layouts in DeckCraft."}{" "}
+                    Save the working copy and quit the editor to review changes
+                    here.
+                  </p>
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={launchNative}
+                  >
+                    Launch {editor}
+                    <ExternalLink />
+                  </button>
+                  {current.previous && (
+                    <button
+                      onClick={() =>
+                        perform(async () =>
+                          saved(
+                            await call<Job>("run_undo", { id: current.id }),
+                          ),
+                        )
+                      }
+                    >
+                      <Undo2 />
+                      Undo last edit
+                    </button>
+                  )}
+                </div>
+              </div>
+              <h2 className="sectionHead">
+                {extension === "xlsx" ? "Sheet names" : "Slide text"} ·{" "}
+                {extension.toUpperCase()}
+              </h2>
+              <pre dir="auto">
+                {current.body || "Open the desktop editor to see this file."}
+              </pre>
+              <p>
+                Outline only (up to 100 entries). Chat editing is currently
+                available for Word drafts only.
+              </p>
+            </section>
+          </div>
         ) : (
           <div className="workspace">
-            <section className="viewer">
+            <section className="viewer" inert={listening}>
               <div className="toolbar">
                 <button
                   className={!review ? "chosen" : ""}
@@ -720,6 +946,13 @@ function App() {
                   {t("Review", "مراجعة")}
                 </button>
                 <div className="spacer" />
+                <button
+                  disabled={busy || !!plan}
+                  onClick={() => setEditing(true)}
+                >
+                  <Pencil />
+                  {t("Quick text edit", "تعديل سريع")}
+                </button>
                 {!review && (
                   <>
                     <button
@@ -791,9 +1024,9 @@ function App() {
                   <img
                     alt="Word document preview"
                     className="doc"
-                    title={t("Click to edit document", "اضغط لتعديل المستند")}
+                    title="Open in WordCraft"
                     onClick={() => {
-                      if (!busy && !plan) setEditing(true);
+                      void launchNative();
                     }}
                     style={{ width: zoom + "%" }}
                     src={preview}
@@ -839,7 +1072,7 @@ function App() {
               </footer>
             </section>
             <section className="chat">
-              <div className="toolbar">
+              <div className="toolbar" inert={listening}>
                 <Sparkles />
                 <strong>{t("Assistant", "المساعد")}</strong>
                 <div className="spacer" />
@@ -851,7 +1084,7 @@ function App() {
                   <Settings2 />
                 </button>
               </div>
-              <div className="messages" ref={chat}>
+              <div className="messages" ref={chat} inert={listening}>
                 <Mark />
                 <h3>{t("How can I help?", "كيف يمكنني المساعدة؟")}</h3>
                 <p>
@@ -930,10 +1163,25 @@ function App() {
                 )}
               </div>
               <div className="compose">
+                {listening && (
+                  <div className="dictating" role="status">
+                    Dictating on device · {speechArabic ? "العربية" : "English"}
+                    <button
+                      aria-label="Cancel dictation"
+                      onClick={() =>
+                        call("voice_stop", { cancel: true }).catch((e) =>
+                          setError(String(e)),
+                        )
+                      }
+                    >
+                      <X />
+                    </button>
+                  </div>
+                )}
                 <textarea
                   placeholder={t("Ask for an edit…", "اطلب تعديلاً…")}
                   value={prompt}
-                  disabled={!!plan || busy}
+                  disabled={!!plan || busy || listening}
                   onChange={(e) => setPrompt(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
@@ -943,16 +1191,36 @@ function App() {
                   }}
                 />
                 <div className="row">
-                  <button onClick={settings}>
+                  <button onClick={settings} disabled={listening}>
                     <Languages />
                     {t("Skill", "مهارة")}
                     <ChevronDown />
                   </button>
                   <div className="spacer" />
                   <button
+                    className="icon"
+                    disabled={listening}
+                    title="Switch dictation language"
+                    aria-label="Switch dictation language"
+                    onClick={() => setSpeechArabic(!speechArabic)}
+                  >
+                    {speechArabic ? "AR" : "EN"}
+                  </button>
+                  <button
+                    className="icon"
+                    title={listening ? "Finish dictation" : "Dictate on device"}
+                    aria-label={
+                      listening ? "Finish dictation" : "Dictate on device"
+                    }
+                    disabled={!!plan || busy}
+                    onClick={dictate}
+                  >
+                    {listening ? <Square /> : <Mic />}
+                  </button>
+                  <button
                     className="primary icon"
                     aria-label="Send"
-                    disabled={!!plan || !prompt.trim() || busy}
+                    disabled={!!plan || !prompt.trim() || busy || listening}
                     onClick={() => send(prompt)}
                   >
                     <ArrowUp />
@@ -969,6 +1237,87 @@ function App() {
           </div>
         )}
       </main>
+      {deleting && (
+        <div className="overlay">
+          <section
+            className="modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="deleteTitle"
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && !busy) setDeleting(undefined);
+            }}
+          >
+            <h2 id="deleteTitle">{t("Delete job?", "حذف المهمة؟")}</h2>
+            <strong dir="auto">{deleting.title}</strong>
+            <p>
+              {t(
+                "This moves the job to Trash. Files, versions and history stay on this computer. Restore it from Jobs → Trash.",
+                "ستنقل المهمة إلى المهملات. تبقى الملفات والإصدارات وسجل التعديلات على الجهاز ويمكن استعادتها.",
+              )}
+            </p>
+            <div className="actions">
+              <button
+                autoFocus
+                disabled={busy}
+                onClick={() => setDeleting(undefined)}
+              >
+                {t("Cancel", "إلغاء")}
+              </button>
+              <button
+                className="deleteJob border"
+                disabled={busy}
+                onClick={() => moveJob(deleting)}
+              >
+                <Trash2 />
+                {t("Move to Trash", "نقل إلى المهملات")}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {native && (
+        <div className="overlay">
+          <section className="modal" role="dialog" aria-label={editor}>
+            {native === "waiting" ? (
+              <>
+                <h2>Editing in {editor}</h2>
+                <p>
+                  Use Save in {editor}, then quit that application to return
+                  here. Save As creates a separate file that Cowork Lite won’t
+                  import automatically.
+                </p>
+                <p>The original file and previous version are unchanged.</p>
+              </>
+            ) : (
+              <>
+                <h2>Keep changes from {editor}?</h2>
+                <p>
+                  Review detected differences, including any unexpected losses.
+                  The check cannot verify formatting or every Office feature.
+                </p>
+                <pre>
+                  {native.changes.join("\n") ||
+                    "File changed. No tracked text or structure differences."}
+                </pre>
+                <div className="actions">
+                  <button disabled={busy} onClick={() => decideNative(false)}>
+                    Keep previous
+                  </button>
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => decideNative(true)}
+                  >
+                    Save new version
+                    <Check />
+                  </button>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      )}
       {editing && current && (
         <DocumentEditor
           job={current}
@@ -1030,7 +1379,11 @@ function App() {
                   );
                 if (modal === "upload")
                   await saved(
-                    await call<Job>("document_add", { title, client }),
+                    await call<Job>("job_create", {
+                      title,
+                      client,
+                      blank,
+                    }),
                   );
                 if (modal === "skill") {
                   if (files["skill.toml"]) {
@@ -1080,7 +1433,8 @@ function App() {
                   {
                     create: t("New template", "قالب جديد"),
                     use: selected?.title,
-                    upload: t("Open Word file", "فتح ملف وورد"),
+                    upload:
+                      blank === "xlsx" ? "New workbook" : "New presentation",
                     import: t("Import skill", "استيراد مهارة"),
                     skill: skill?.title,
                     settings: current
@@ -1217,8 +1571,8 @@ function App() {
               <>
                 {titleInput}
                 <p>
-                  Choose an unlocked .docx file. Your original stays untouched.
-                  If saving changes its contents, import stops.
+                  Create a blank .{blank} file, then open it in{" "}
+                  {blank === "xlsx" ? "GridCraft" : "DeckCraft"}.
                 </p>
               </>
             )}
@@ -1374,21 +1728,21 @@ function App() {
               <button type="button" onClick={close}>
                 {t("Cancel", "إلغاء")}
               </button>
-              {modal === "export" && (
+              {modal === "export" && word && (
                 <button className="border" value="pdf">
                   PDF
                 </button>
               )}
               {modal !== "import" && (
-                <button className="primary" disabled={busy} value="docx">
+                <button className="primary" disabled={busy} value={extension}>
                   {
                     {
                       create: "Save template",
                       use: "Create Word draft",
-                      upload: "Choose file",
+                      upload: blank ? "Create file" : "Choose file",
                       skill: files["skill.toml"] ? "Install skill" : "Done",
                       settings: "Save settings",
-                      export: "Word (.docx)",
+                      export: word ? "Word (.docx)" : `Export .${extension}`,
                     }[modal]
                   }
                   <ArrowRight />

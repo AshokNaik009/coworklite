@@ -10,7 +10,7 @@ templates, import translation instructions, generate a real Word draft,
 preview a proposed edit, run it and undo it. No cloud key or local weights
 are needed for this workflow.
 
-[Watch the updated walkthrough](docs/demo/direct-editing.mp4) ·
+[Watch the updated walkthrough](docs/demo/cowork-lite-walkthrough.mp4) ·
 [Beta test guide](docs/beta-testing.md) · [M0 test results](docs/m0-results.md) ·
 [Full product specification](SPEC.md)
 
@@ -21,7 +21,7 @@ are needed for this workflow.
 The local assistant recognises a small set of edit commands, not arbitrary
 instructions. Doer-driven planning, the sandbox, a resumable translation
 queue, translation memory, complete role-based approvals, spreadsheet and
-slide editing in the UI, PDF intake and OCR are not ready. The Word editor
+slide chat commands, PDF intake and OCR are not ready. The Word editor
 can export a PDF; this is not PDF ingestion. Arabic UI coverage is partial.
 There is no signed installer. The spec describes goals, not shipped features.
 
@@ -34,7 +34,7 @@ There is no signed installer. The spec describes goals, not shipped features.
 | macOS | Xcode Command Line Tools (`xcode-select --install`). WebKit is supplied by macOS. |
 | Windows | Microsoft C++ Build Tools with the Desktop development with C++ workload, Windows SDK and WebView2 |
 | Linux development | WebKitGTK 4.1 and native build dependencies. Follow the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your distribution. |
-| Document editors | Separate, pinned WordCraft, GridCraft and DeckCraft command-line binaries. No Office subscription is needed for the probe. |
+| Document editors | Separate, pinned WordCraft, GridCraft and DeckCraft desktop and command-line binaries. macOS dictation also requires the Swift compiler at build time. |
 | Optional local AI | CMake and Clang for the engine. Plan for 16 GB RAM and 10.89 GB of weights for the default pair including vision. The Reader alone needs a 4.22 GB download. |
 
 The file probe needs neither a model nor a cloud key. Network access is
@@ -57,8 +57,8 @@ while read -r editor revision; do
   curl -fsSL "https://codeload.github.com/storytold/$editor/tar.gz/$revision" |
     tar -xz --strip-components=1 -C "$src"
   cargo build --locked --manifest-path "$src/Cargo.toml" \
-    --target-dir .m0/target -p "$editor-cli"
-  cp ".m0/target/debug/$editor-cli" apps/desktop/src-tauri/craft/
+    --target-dir .m0/target -p "$editor-cli" -p "$editor"
+  cp ".m0/target/debug/$editor-cli" ".m0/target/debug/$editor" apps/desktop/src-tauri/craft/
   for file in LICENSE-APACHE LICENSE-MIT NOTICE; do
     cp "$src/$file" "apps/desktop/src-tauri/craft/$editor-$file"
   done
@@ -69,7 +69,7 @@ deckcraft d188f9f875820488b7f6bf67b1f32e23b11fd184
 PINS
 ```
 
-These commands target macOS. The app verifies the CLI hashes captured
+These commands target macOS. The app verifies the editor hashes captured
 at build time. Build only from trusted sources. The binaries and licence
 copies are local build resources, not committed to this repository.
 
@@ -93,8 +93,26 @@ data → Create Word draft. In the assistant, choose “Change the rent to
 AED 6,000”. Check the exact match, click **Run**, then **Undo last edit**.
 Use **Export** with a new filename. Saving over existing files is refused.
 
-**Manual editing:** open a Word job and click **Edit document** next to
-**Export**, or click the page preview. Type directly into the page, including
+**Guide** opens a practice lease and links to model settings. **Jobs → Delete**
+asks for confirmation and moves a job to **Trash**. Restore it there to
+recover its history. This is not permanent erasure.
+
+**Desktop editing:** use **Open Office file** for DOCX, XLSX or PPTX.
+The filename supplies the job title. Import keeps a byte-for-byte working
+copy without converting the file. Protected files, active content and
+external relationships (including hyperlinks) are refused.
+**Templates** also creates blank spreadsheets and presentations. Open
+the working copy in WordCraft, GridCraft or DeckCraft. Save in place and
+quit that editor, then review the changes before saving a new version.
+Save As to another path is not picked up. Only Word jobs have chat.
+
+**Dictation on macOS:** select EN or AR next to the microphone in chat.
+Allow microphone and speech access, speak, then stop and review the draft
+before sending. Dictation requires on-device language support and stops
+after 45 seconds. It does not fall back to cloud recognition.
+
+**Quick text edit:** use this secondary button in the Word preview toolbar.
+Type directly into the page, including
 multiple paragraphs and repeated text. **Save changes** (Cmd/Ctrl+S) creates
 one version. **Back** lets you discard edits. This is a body-text editor,
 not a layout or rich-text editor. Translated paragraphs must stay aligned

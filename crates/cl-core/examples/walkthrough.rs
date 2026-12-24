@@ -29,7 +29,10 @@ fn main() -> cl_types::Result<()> {
             continue;
         }
         let export = base.join("Export.docx");
-        let path = if cmd == "job_export" {
+        let fixture = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+        let path = if cmd == "document_add" {
+            Some(fixture.as_deref().unwrap_or(&export))
+        } else if cmd == "job_export" {
             Some(export.as_path())
         } else {
             None

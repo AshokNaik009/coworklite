@@ -38,6 +38,50 @@ pub const EDITORS: &[Editor] = &[
     },
 ];
 
+pub fn desktop(bin: &Path, editor: &str, copy: &Path) -> Result<()> {
+    if !EDITORS.iter().any(|e| e.name == editor) {
+        return Err("Unsupported editor".into());
+    }
+    let exe = bin.join(format!("{editor}{}", env::consts::EXE_SUFFIX));
+    let status = Command::new(exe)
+        .current_dir(copy.parent().ok_or("Missing working directory")?)
+        .arg(copy)
+        .env_remove("WORDCRAFT_CONTROL_PORT")
+        .env_remove("GRIDCRAFT_CONTROL_PORT")
+        .env_remove("DECKCRAFT_CONTROL_PORT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| format!("Cannot start {editor}. Install the pinned desktop app."))?;
+    if !status.success() {
+        return Err(format!("{editor} exited unexpectedly. Previous version retained.").into());
+    }
+    Ok(())
+}
+
+pub fn blank(bin: &Path, root: &Path, out: &Path) -> Result<()> {
+    let (name, new, save) = match out.extension().and_then(|e| e.to_str()) {
+        Some("xlsx") => ("gridcraft", "new_workbook", "save_workbook"),
+        Some("pptx") => ("deckcraft", "new_presentation", "save_presentation"),
+        _ => return Err("Unsupported blank document".into()),
+    };
+    if out.parent() != Some(root) || out.try_exists()? {
+        return Err("Invalid destination".into());
+    }
+    let editor = EDITORS
+        .iter()
+        .find(|e| e.name == name)
+        .ok_or("Editor missing")?;
+    session(
+        editor,
+        bin,
+        root,
+        &[(new, json!({})), (save, json!({"path":out}))],
+    )?;
+    Ok(())
+}
+
 fn verify_tools(editor: &Editor, result: &Value) -> Result<()> {
     let tools = result["tools"].as_array().ok_or("invalid tools/list")?;
     for name in editor.required.split_whitespace() {

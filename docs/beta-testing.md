@@ -1,6 +1,6 @@
 # Cowork Lite · product review
 
-[Watch the captioned walkthrough](demo/direct-editing.mp4) · [Build instructions](../README.md)
+[Watch the captioned walkthrough](demo/cowork-lite-walkthrough.mp4) · [Build instructions](../README.md)
 
 The goal of this session is to find out whether an office can produce a
 reusable Word draft, verify a change and recover from a mistake. Use only
@@ -8,11 +8,11 @@ fictional details. No API key is needed. This is not a translation-quality
 assessment, a production deployment or a certification tool.
 
 The recording runs the production React interface in Chrome with a
-test-only pipe to the Rust engine, SQLite and WordCraft. It uses a fresh
+test-only pipe to the Rust engine, SQLite and the three Craft CLIs. It uses a fresh
 test database, substitutes a temporary export destination for the native
 save dialog and adds captions. It does not simulate document responses
 or contact an AI service. Native dialogs, OS key storage, local inference,
-cloud translation and installer behaviour are not demonstrated.
+cloud translation, speech capture, native editor windows and installer behaviour are not demonstrated.
 
 ## Five-minute test
 
@@ -27,9 +27,14 @@ cloud translation and installer behaviour are not demonstrated.
 | [Import a skill](demo/07-import.png) | Copy the [three example files](examples/skills/uae-lease-clause/). Change `id` to `office-tenancy` and `title` to `Office tenancy terminology`. Select all three together and review the instructions. |
 | [Reuse the skill](demo/08-skills.png) | Install, restart the app, reopen the job and select the new skill under **Skill**. Leave cloud use off. |
 | [Settings](demo/09-settings.png) | Switch to Dark and reopen the application. Confirm the theme persists. An empty model folder shows download controls; existing files show Verify. |
-| [Manual edit](demo/10-manual.png) | Click Edit document or the page preview. Change the location and the parties paragraph. Save both together and inspect the rendered file. |
+| [Manual edit](demo/10-manual.png) | Click Quick text edit. Change the location and the parties paragraph. Save both together and inspect the rendered file. |
 | [Reference plan](demo/11-reference.png) | Ask to change the reference prefix from DXB to SSE. Both codes should be listed, with the original suffix. |
 | [Check the result](demo/12-dark.png) | Verify both codes and the manually edited location. Undo should restore DXB without undoing the earlier location edit. |
+| [Native controls](demo/13-native-controls.png) | In the desktop build, open WordCraft, save a change and quit the editor. Inspect and accept the change. Test dictation separately; it should not send automatically. |
+| [Open an existing DOCX](demo/19-import-docx.png) | Choose Open Office file and select a synthetic DOCX. No job name is required. Verify the preview and compare an unedited export with the original. |
+| [Guide](demo/14-guide.png) | Open model settings, return to the guide and start a practice lease. |
+| [Workbook](demo/15-workbook.png) and [slides](demo/16-slides.png) | Create both files. In the desktop build, try editing them in GridCraft and DeckCraft. |
+| [Delete](demo/17-delete.png) and [restore](demo/18-restore.png) | Cancel once, then confirm deletion. Restore from Jobs → Trash and check the revision. |
 
 ## Feedback to return
 
