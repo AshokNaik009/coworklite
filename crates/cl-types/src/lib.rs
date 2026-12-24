@@ -20,6 +20,13 @@ pub struct Skill {
     pub checks: Vec<String>,
     pub temperature: f32,
     pub max_output_tokens: u32,
+    /// "translate", "rewrite" or "check". Only the first existed at the start.
+    #[serde(default = "translate")]
+    pub task: String,
+}
+
+fn translate() -> String {
+    "translate".into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,6 +42,9 @@ pub struct Job {
     pub skill: String,
     pub cloud: bool,
     pub model: String,
+    /// Whose model `model` is, when `cloud` is on.
+    #[serde(default)]
+    pub provider: String,
     pub source: String,
     #[serde(default)]
     pub findings: Vec<serde_json::Value>,

@@ -10,6 +10,8 @@ struct Spec {
     id: String,
     title: String,
     version: u32,
+    #[serde(default = "translate")]
+    task: String,
     model_role: String,
     thinking: bool,
     temperature: f32,
@@ -20,6 +22,10 @@ struct Spec {
     max_retries: u8,
     when: Scope,
     context: Limits,
+}
+
+fn translate() -> String {
+    "translate".into()
 }
 
 #[derive(Deserialize)]
@@ -78,7 +84,12 @@ pub fn skill(files: &Value) -> Result<Skill> {
     }
     if schema != expected
         || !spec.tools.is_empty()
-        || spec.model_role != "reader"
+        || spec.model_role
+            != match spec.task.as_str() {
+                "translate" => "reader",
+                "rewrite" | "check" => "doer",
+                _ => return Err("Set task to translate, rewrite or check.".into()),
+            }
         || spec.thinking
         || spec.output_schema != "output.schema.json"
         || spec.max_retries > 1
@@ -88,7 +99,7 @@ pub fn skill(files: &Value) -> Result<Skill> {
         || spec.context.max_examples > 2
         || spec.context.neighbour_segments > 1
     {
-        return Err("Only paragraph translation skills with a single target string, no tools and standard context limits are supported.".into());
+        return Err("Only skills with a single target string, no tools and standard context limits are supported. Translation uses the reader; rewrite and check use the doer.".into());
     }
     if !(0.0..=1.0).contains(&spec.temperature)
         || !(1..=1500).contains(&spec.max_output_tokens)
@@ -123,6 +134,7 @@ pub fn skill(files: &Value) -> Result<Skill> {
         checks: spec.checks,
         temperature: spec.temperature,
         max_output_tokens: spec.max_output_tokens,
+        task: spec.task,
     })
 }
 
@@ -165,7 +177,7 @@ pub fn fill(template: &Template, values: &Value) -> Result<String> {
     Ok(result.into_owned())
 }
 
-pub fn defaults() -> Result<(Vec<Template>, Skill)> {
+pub fn defaults() -> Result<(Vec<Template>, Vec<Skill>)> {
     let mut templates = Vec::new();
     for (id, title, description, body) in [
         (
@@ -191,12 +203,21 @@ pub fn defaults() -> Result<(Vec<Template>, Skill)> {
         t.id = id.into();
         templates.push(t);
     }
-    let built_in = skill(&json!({
-        "skill.toml":include_str!("../../../docs/examples/skills/uae-lease-clause/skill.toml"),
-        "prompt.md":include_str!("../../../docs/examples/skills/uae-lease-clause/prompt.md"),
-        "output.schema.json":include_str!("../../../docs/examples/skills/uae-lease-clause/output.schema.json")
-    }))?;
-    Ok((templates, built_in))
+    macro_rules! built_in {
+        ($($id:literal),+) => { vec![$(skill(&json!({
+            "skill.toml":include_str!(concat!("../../../docs/examples/skills/",$id,"/skill.toml")),
+            "prompt.md":include_str!(concat!("../../../docs/examples/skills/",$id,"/prompt.md")),
+            "output.schema.json":include_str!(concat!("../../../docs/examples/skills/",$id,"/output.schema.json"))
+        }))?),+] };
+    }
+    // Lists show the newest first, so the translation skill goes in last.
+    let skills = built_in!(
+        "handover-note",
+        "check-before-sending",
+        "plain-rewrite",
+        "uae-lease-clause"
+    );
+    Ok((templates, skills))
 }
 
 #[cfg(test)]

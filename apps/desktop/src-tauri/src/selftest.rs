@@ -3,6 +3,7 @@
 //! {"js":"return document.title"}  run an async function body in the page
 //! {"file":"/path"}                answer the next file dialog (null cancels)
 //! {"shot":"/path.tiff"}           picture of the page
+//! {"hide":true}                   hide the window, or show it again
 //! {"close":true}                  close the window as a person would
 //!
 //! Compiled only with `--features selftest`, which no release build sets.
@@ -33,7 +34,30 @@ pub fn selftest_reply(reply: Value) {
     say(&reply);
 }
 
+/// Editors do not paint in a covered window, which leaves pictures blank.
+#[cfg(target_os = "macos")]
+fn paint_when_covered(app: &tauri::AppHandle) {
+    use objc2_web_kit::WKWebView;
+    let Some(page) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = page.with_webview(|view| {
+        // SAFETY: Tauri runs this on the main thread with its live WKWebView,
+        // which is asked first whether it has this private switch.
+        unsafe {
+            let view = &*view.inner().cast::<WKWebView>();
+            let switch = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+            let known: bool = objc2::msg_send![view, respondsToSelector: switch];
+            if known {
+                let _: () = objc2::msg_send![view, _setWindowOcclusionDetectionEnabled: false];
+            }
+        }
+    });
+}
+
 pub fn start(app: tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    paint_when_covered(&app);
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if let Err(error) = step(&app, &line) {
@@ -59,7 +83,9 @@ fn step(app: &tauri::AppHandle, line: &str) -> Result<(), String> {
     if let Some(path) = request["shot"].as_str() {
         return shot(&page, path.into());
     }
-    if request["close"] == true {
+    if let Some(hide) = request["hide"].as_bool() {
+        if hide { page.hide() } else { page.show() }.map_err(|e| e.to_string())?;
+    } else if request["close"] == true {
         page.close().map_err(|e| e.to_string())?;
     } else if let Some(path) = request.get("file") {
         FILES

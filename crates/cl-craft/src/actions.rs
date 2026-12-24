@@ -62,11 +62,17 @@ pub struct Action {
     pub italic: Option<bool>,
     pub underline: Option<bool>,
     pub size: Option<f64>,
+    /// "larger" or "smaller", from whatever size the text has now.
+    pub resize: Option<String>,
     pub font: Option<String>,
     pub color: Option<String>,
     pub align: Option<String>,
     pub style: Option<String>,
     pub rtl: Option<bool>,
+    /// Bytes of the one target this action may touch. Set from the person's
+    /// selection, never by the model.
+    #[serde(skip)]
+    pub span: Option<(usize, usize)>,
 }
 
 pub fn action_names(ext: &str) -> &'static [&'static str] {
@@ -403,6 +409,13 @@ impl Range {
                 && (self.from.0..=self.to.0).contains(row)
                 && (self.rows || (self.from.1..=self.to.1).contains(col)))
     }
+    fn covers(&self, other: &Self) -> bool {
+        self.sheet == other.sheet
+            && self.from.0 <= other.from.0
+            && self.to.0 >= other.to.0
+            && (self.rows
+                || (!other.rows && self.from.1 <= other.from.1 && self.to.1 >= other.to.1))
+    }
     fn local(&self) -> String {
         if self.rows {
             return format!("{}:{}", self.from.0 + 1, self.to.0 + 1);
@@ -602,6 +615,12 @@ fn format_words(action: &Action) -> Result<String> {
         }
         words.push(format!("{size} point"));
     }
+    if let Some(resize) = &action.resize {
+        if !["larger", "smaller"].contains(&resize.as_str()) {
+            return Err("Choose larger or smaller".into());
+        }
+        words.push(resize.clone());
+    }
     if let Some(font) = &action.font {
         if font.is_empty() || font.len() > 80 || font.contains(['\n', '\0']) {
             return Err("Choose a font by name".into());
@@ -644,14 +663,63 @@ pub fn rehearse(
     }
     let mut state = items.to_vec();
     let mut lines = Vec::new();
-    for action in ordered(ext, items, actions)? {
-        lines.push(step(ext, &mut state, sheets, &action)?);
+    let mut todo = ordered(ext, items, actions)?;
+    for at in 0..todo.len() {
+        lines.push(advance(ext, &mut state, sheets, &mut todo, at)?);
     }
     Ok(Rehearsal {
         items: state,
         description: lines.join("\n\n"),
         deletes: actions.iter().any(|a| a.action == "delete_part"),
     })
+}
+
+/// Run one step on the rehearsed state. When it changes the length of selected
+/// text, later actions on the same selection follow.
+fn advance(
+    ext: &str,
+    items: &mut Vec<Item>,
+    sheets: &[String],
+    todo: &mut [Action],
+    at: usize,
+) -> Result<String> {
+    let len = |items: &[Item], id: &str| items.iter().find(|i| i.id == id).map(|i| i.text.len());
+    let target = todo[at].targets.first().cloned().unwrap_or_default();
+    let before = len(items, &target);
+    let line = step(ext, items, sheets, &todo[at])?;
+    if todo[at].span.is_some()
+        && let (Some(before), Some(after)) = (before, len(items, &target))
+    {
+        for later in todo[at + 1..]
+            .iter_mut()
+            .filter(|a| a.targets.first() == Some(&target))
+        {
+            if let Some((_, end)) = &mut later.span {
+                *end = (*end + after).saturating_sub(before);
+            }
+        }
+    }
+    Ok(line)
+}
+
+/// The text an action may touch: all of its target, or the selected part.
+fn reach<'a>(item: &'a Item, action: &Action) -> Result<(&'a str, usize)> {
+    let Some((a, b)) = action.span else {
+        return Ok((&item.text, 0));
+    };
+    let text = item
+        .text
+        .get(a..b)
+        .ok_or("The selection moved. Select the text again")?;
+    Ok((text, a))
+}
+
+/// Swap the reachable text for `with` and return the whole new text.
+fn spliced(item: &Item, action: &Action, with: &str) -> Result<String> {
+    let (part, at) = reach(item, action)?;
+    let mut text = item.text.clone();
+    text.replace_range(at..at + part.len(), with);
+    Ok(text)
 }
 
 fn structural(action: &Action) -> bool {
@@ -762,22 +830,23 @@ fn step(ext: &str, items: &mut Vec<Item>, sheets: &[String], action: &Action) ->
             } else {
                 select(items, &action.targets)?
             };
-            let hits: Vec<usize> = picked
-                .into_iter()
-                .filter(|i| items[*i].text.contains(find))
-                .collect();
+            let mut hits = Vec::new();
+            for i in picked {
+                if reach(&items[i], action)?.0.contains(find) {
+                    hits.push(i);
+                }
+            }
             if hits.is_empty() {
                 return Err(format!("“{}” does not appear there exactly", short(find)).into());
             }
             if !everywhere && hits.iter().any(|i| !items[*i].plain()) {
                 return Err("That paragraph holds a field or picture. Edit it by hand.".into());
             }
-            let total: usize = hits
-                .iter()
-                .map(|i| items[*i].text.matches(find).count())
-                .sum();
+            let mut total = 0;
             for i in &hits {
-                let text = items[*i].text.replace(find, replace);
+                let part = reach(&items[*i], action)?.0;
+                total += part.matches(find).count();
+                let text = spliced(&items[*i], action, &part.replace(find, replace))?;
                 set_text(&mut items[*i], text);
             }
             Ok(format!(
@@ -803,11 +872,16 @@ fn step(ext: &str, items: &mut Vec<Item>, sheets: &[String], action: &Action) ->
             }
             let line = format!(
                 "Rewrite {}:\n− {}\n+ {}",
-                items[i].id,
-                short(&items[i].text),
+                if action.span.is_some() {
+                    "the selection"
+                } else {
+                    &items[i].id
+                },
+                short(reach(&items[i], action)?.0),
                 short(text)
             );
-            set_text(&mut items[i], text.into());
+            let text = spliced(&items[i], action, text)?;
+            set_text(&mut items[i], text);
             Ok(line)
         }
         "insert_after" => {
@@ -1051,6 +1125,10 @@ fn step(ext: &str, items: &mut Vec<Item>, sheets: &[String], action: &Action) ->
                 return Ok(format!("Make {} {words}.", list.join(", ")));
             }
             let picked = select(items, &action.targets)?;
+            if action.span.is_some() {
+                let part = reach(&items[picked[0]], action)?.0;
+                return Ok(format!("Make the selection {words}:\n• {}", short(part)));
+            }
             Ok(format!(
                 "Make {} part{} {words}:{}",
                 picked.len(),
@@ -1077,6 +1155,236 @@ fn set_text(item: &mut Item, text: String) {
         *len = (*len + text.len()).saturating_sub(item.text.len());
     }
     item.text = text;
+}
+
+// ---------------------------------------------------------------- selection
+
+/// What the person marked in the editor before asking. Nothing outside it may
+/// change.
+pub struct Selected {
+    /// Parts by id, with the marked bytes when only some of the text is.
+    parts: Vec<(String, Option<(usize, usize)>)>,
+    /// Marked cells of a workbook.
+    ranges: Vec<Range>,
+}
+
+/// Read the selection the editor reported. It is checked against the file, so
+/// a stale one is refused instead of landing somewhere else.
+pub fn selected(ext: &str, items: &[Item], sheets: &[String], raw: &Value) -> Result<Selected> {
+    let mut found = Selected {
+        parts: Vec::new(),
+        ranges: Vec::new(),
+    };
+    match ext {
+        "docx" => {
+            let end = |name: &str| -> Result<(Vec<u32>, usize)> {
+                let pos = &raw[name];
+                if pos["story"] != "body" {
+                    return Err("Select text in the body of the document. Headers and footers can be changed without a selection.".into());
+                }
+                let path = serde_json::from_value(pos["path"].clone())?;
+                Ok((
+                    path,
+                    usize::try_from(pos["off"].as_u64().ok_or("Select the text again")?)?,
+                ))
+            };
+            let (mut a, mut b) = (end("anchor")?, end("focus")?);
+            if b < a {
+                std::mem::swap(&mut a, &mut b);
+            }
+            for item in items {
+                let Place::Word(path, len) = &item.place else {
+                    continue;
+                };
+                if *path < a.0 || *path > b.0 || item.kind == "blank" {
+                    continue;
+                }
+                let from = if *path == a.0 { a.1 } else { 0 };
+                let to = if *path == b.0 { b.1 } else { *len };
+                if from >= to {
+                    continue;
+                }
+                let whole = from == 0 && to >= *len;
+                if !whole && (!item.plain() || item.text.get(from..to).is_none()) {
+                    return Err("That paragraph holds a field, picture or tracked change. Select all of it.".into());
+                }
+                found
+                    .parts
+                    .push((item.id.clone(), (!whole).then_some((from, to))));
+            }
+        }
+        "xlsx" => {
+            let sheet = raw["sheet"].as_str().ok_or("Select the cells again")?;
+            let list: Vec<String> = raw["range"]
+                .as_str()
+                .ok_or("Select the cells again")?
+                .split([',', ' '])
+                .filter(|r| !r.is_empty())
+                .map(|r| format!("{sheet}!{r}"))
+                .collect();
+            found.ranges = sheet_ranges(items, sheets, &list)?;
+            for item in items {
+                if found.ranges.iter().any(|r| r.holds(item)) {
+                    found.parts.push((item.id.clone(), None));
+                }
+            }
+        }
+        _ => {
+            let on = usize::try_from(raw["slide"].as_u64().ok_or("Select the text again")?)?;
+            let text = &raw["text"];
+            for item in items {
+                let Place::Shape { slide, id, cell } = item.place else {
+                    continue;
+                };
+                if slide != on {
+                    continue;
+                }
+                if text.is_object() {
+                    let here = cell.map(|(r, c)| json!([r, c])).unwrap_or(Value::Null);
+                    if text["shape"] != id || text["cell"] != here || text["notes"] == true {
+                        continue;
+                    }
+                    let ends = (
+                        slide_byte(&item.text, &text["anchor"]),
+                        slide_byte(&item.text, &text["caret"]),
+                    );
+                    let (Some(a), Some(b)) = ends else {
+                        return Err("Select the text again".into());
+                    };
+                    let (a, b) = (a.min(b), a.max(b));
+                    let whole = a == 0 && b == item.text.len();
+                    found
+                        .parts
+                        .push((item.id.clone(), (!whole).then_some((a, b))));
+                } else if raw["shapes"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|s| *s == id))
+                {
+                    found.parts.push((item.id.clone(), None));
+                }
+            }
+        }
+    }
+    if found.parts.is_empty() && found.ranges.is_empty() {
+        return Err("Nothing with text is selected. Select it again, or remove the selection from the chat.".into());
+    }
+    Ok(found)
+}
+
+impl Selected {
+    /// True when nothing is left outside, as after Select All.
+    pub fn everything(&self, items: &[Item]) -> bool {
+        items
+            .iter()
+            .filter(|i| i.kind != "blank" && !i.fixed())
+            .all(|i| self.parts.contains(&(i.id.clone(), None)))
+    }
+
+    /// The marked parts, cut to the marked text, for the model to read.
+    pub fn items(&self, items: &[Item]) -> Vec<Item> {
+        self.parts
+            .iter()
+            .filter_map(|(id, span)| {
+                let mut item = items.iter().find(|i| i.id == *id)?.clone();
+                if let Some((a, b)) = span {
+                    let text = item.text.get(*a..*b)?.to_string();
+                    set_text(&mut item, text);
+                }
+                Some(item)
+            })
+            .collect()
+    }
+
+    /// Hold actions to the selection, and refuse any that reach outside it.
+    pub fn limit(
+        &self,
+        items: &[Item],
+        sheets: &[String],
+        actions: Vec<Action>,
+    ) -> Result<Vec<Action>> {
+        const OUTSIDE: &str = "That change reaches outside the selected text. Remove the selection to change the whole file";
+        let mut out = Vec::new();
+        for mut action in actions {
+            let everything = action.targets.is_empty()
+                || action
+                    .targets
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "all" | "selection"));
+            if !self.ranges.is_empty() {
+                if everything {
+                    action.targets = self.ranges.iter().map(Range::full).collect();
+                }
+                for mut range in sheet_ranges(items, sheets, &action.targets)? {
+                    if let Some(values) = action
+                        .values
+                        .as_ref()
+                        .filter(|_| action.action == "set_cells")
+                    {
+                        let wide = values.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                        range.to.0 = range.from.0 + u32::try_from(values.len().max(1))? - 1;
+                        range.to.1 = range.from.1 + u32::try_from(wide)? - 1;
+                    }
+                    if !self.ranges.iter().any(|r| r.covers(&range)) {
+                        return Err(OUTSIDE.into());
+                    }
+                }
+                out.push(action);
+                continue;
+            }
+            let wanted: BTreeSet<&str> = if everything {
+                self.parts.iter().map(|(id, _)| id.as_str()).collect()
+            } else {
+                select(items, &action.targets)?
+                    .into_iter()
+                    .map(|i| items[i].id.as_str())
+                    .collect()
+            };
+            if wanted
+                .iter()
+                .any(|id| !self.parts.iter().any(|(p, _)| p == id))
+            {
+                return Err(OUTSIDE.into());
+            }
+            let whole = matches!(
+                action.action.as_str(),
+                "format_paragraph" | "set_direction" | "insert_after"
+            );
+            let picked = |cut: bool| -> Vec<&(String, Option<(usize, usize)>)> {
+                self.parts
+                    .iter()
+                    .filter(|(id, span)| {
+                        wanted.contains(id.as_str()) && (span.is_some() && !whole) == cut
+                    })
+                    .collect()
+            };
+            let targets: Vec<String> = picked(false).iter().map(|(id, _)| id.clone()).collect();
+            if !targets.is_empty() {
+                out.push(Action {
+                    targets,
+                    ..action.clone()
+                });
+            }
+            for (id, span) in picked(true) {
+                let mut part = Action {
+                    targets: vec![id.clone()],
+                    span: *span,
+                    ..action.clone()
+                };
+                if part.action == "delete_part" {
+                    // Part of a paragraph goes; the paragraph stays.
+                    let item = items
+                        .iter()
+                        .find(|i| i.id == *id)
+                        .ok_or("Select the text again")?;
+                    part.find = Some(reach(item, &part)?.0.to_string());
+                    part.replace = Some(String::new());
+                    part.action = "replace_text".into();
+                }
+                out.push(part);
+            }
+        }
+        Ok(out)
+    }
 }
 
 // ---------------------------------------------------------------- editing
@@ -1107,16 +1415,17 @@ pub fn apply(
         false
     };
     let result = (|| -> Result<()> {
-        for action in ordered(ext, items, actions)? {
+        let mut todo = ordered(ext, items, actions)?;
+        for at in 0..todo.len() {
             if stop() {
                 return Err("Stopped. The previous version is unchanged.".into());
             }
             match ext {
-                "docx" => word_step(surface, &state, &action, tracked)?,
-                "xlsx" => sheet_step(surface, &state, sheets, &action)?,
-                _ => slide_step(surface, &state, &action)?,
+                "docx" => word_step(surface, &state, &todo[at], tracked)?,
+                "xlsx" => sheet_step(surface, &state, sheets, &todo[at])?,
+                _ => slide_step(surface, &state, &todo[at])?,
             }
-            step(ext, &mut state, sheets, &action)?;
+            advance(ext, &mut state, sheets, &mut todo, at)?;
         }
         Ok(())
     })();
@@ -1154,11 +1463,8 @@ fn word_step(
             }
             for i in select(items, &action.targets)? {
                 let (path, _) = place(i)?;
-                let hits: Vec<usize> = items[i]
-                    .text
-                    .match_indices(find)
-                    .map(|(at, _)| at)
-                    .collect();
+                let (part, from) = reach(&items[i], action)?;
+                let hits: Vec<usize> = part.match_indices(find).map(|(at, _)| from + at).collect();
                 for at in hits.into_iter().rev() {
                     word_range(surface, (&path, at), (&path, at + find.len()))?;
                     if with.is_empty() {
@@ -1171,8 +1477,9 @@ fn word_step(
         }
         "rewrite" => {
             let (path, len) = place(select(items, &action.targets)?[0])?;
+            let (from, to) = action.span.unwrap_or((0, len));
             surface.exec("review.trackChanges", json!({"value":tracked}))?;
-            word_range(surface, (&path, 0), (&path, len))?;
+            word_range(surface, (&path, from), (&path, to))?;
             surface.exec(
                 "text.insert",
                 json!({"text":required(&action.text, "text")?}),
@@ -1218,7 +1525,8 @@ fn word_step(
         name => {
             for i in select(items, &action.targets)? {
                 let (path, len) = place(i)?;
-                word_range(surface, (&path, 0), (&path, len))?;
+                let (from, to) = action.span.unwrap_or((0, len));
+                word_range(surface, (&path, from), (&path, to))?;
                 match name {
                     "format_text" => {
                         let mut props = json!({});
@@ -1239,7 +1547,15 @@ fn word_step(
                         if let Some(color) = &action.color {
                             props["color"] = json!(color.trim_start_matches('#'));
                         }
-                        surface.exec("format.set", json!({"props":props}))?;
+                        if props.as_object().is_some_and(|p| !p.is_empty()) {
+                            surface.exec("format.set", json!({"props":props}))?;
+                        }
+                        resize(
+                            surface,
+                            action,
+                            ("format.growFont", "format.shrinkFont"),
+                            &json!({}),
+                        )?;
                     }
                     "format_paragraph" => {
                         if let Some(style) = &action.style {
@@ -1331,6 +1647,8 @@ fn sheet_step(
                 if let Some(size) = action.size {
                     surface.exec("home.fontSize", json!({"range":full,"size":size}))?;
                 }
+                let commands = ("home.increaseFontSize", "home.decreaseFontSize");
+                resize(surface, action, commands, &json!({"range":full}))?;
                 if let Some(font) = &action.font {
                     surface.exec("home.fontName", json!({"range":full,"name":font}))?;
                 }
@@ -1354,6 +1672,43 @@ fn sheet_step(
         }
     }
     Ok(())
+}
+
+/// Two steps of the editor's own size list: one is hard to notice.
+fn resize(
+    surface: &mut dyn Surface,
+    action: &Action,
+    (grow, shrink): (&str, &str),
+    params: &Value,
+) -> Result<()> {
+    if let Some(way) = &action.resize {
+        let command = if way == "larger" { grow } else { shrink };
+        for _ in 0..2 {
+            surface.exec(command, params.clone())?;
+        }
+    }
+    Ok(())
+}
+
+/// DeckCraft counts paragraphs and characters, not bytes.
+fn slide_place(text: &str, at: usize) -> [usize; 2] {
+    let before = text.get(..at).unwrap_or(text);
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    [before.matches('\n').count(), line.chars().count()]
+}
+
+fn slide_byte(text: &str, at: &Value) -> Option<usize> {
+    let line = usize::try_from(at[0].as_u64()?).ok()?;
+    let column = usize::try_from(at[1].as_u64()?).ok()?;
+    let mut start = 0;
+    for (i, row) in text.split('\n').enumerate() {
+        if i == line {
+            let inside = row.char_indices().nth(column).map_or(row.len(), |(b, _)| b);
+            return Some(start + inside);
+        }
+        start += row.len() + 1;
+    }
+    None
 }
 
 fn slide_step(surface: &mut dyn Surface, items: &[Item], action: &Action) -> Result<()> {
@@ -1383,14 +1738,17 @@ fn slide_step(surface: &mut dyn Surface, items: &[Item], action: &Action) -> Res
                 return Ok(());
             }
             for i in select(items, &action.targets)? {
-                if items[i].text.contains(find) {
-                    set(surface, &items[i], &items[i].text.replace(find, with))?;
+                let part = reach(&items[i], action)?.0;
+                if part.contains(find) {
+                    let text = spliced(&items[i], action, &part.replace(find, with))?;
+                    set(surface, &items[i], &text)?;
                 }
             }
         }
         "rewrite" => {
             let i = select(items, &action.targets)?[0];
-            set(surface, &items[i], required(&action.text, "text")?)?;
+            let text = spliced(&items[i], action, required(&action.text, "text")?)?;
+            set(surface, &items[i], &text)?;
         }
         "insert_after" => {
             let i = *select(items, &action.targets)?.last().ok_or("No target")?;
@@ -1423,6 +1781,21 @@ fn slide_step(surface: &mut dyn Surface, items: &[Item], action: &Action) -> Res
             for (slide, ids) in slides {
                 surface.exec("slide.go", json!({"index":slide}))?;
                 surface.exec("edit.select", json!({"ids":ids}))?;
+                if let Some((from, to)) = action.span {
+                    let item = &items[select(items, &action.targets)?[0]];
+                    let Place::Shape { id, cell, .. } = item.place else {
+                        return Err("That part has no text".into());
+                    };
+                    let mut params = json!({"id":id});
+                    if let Some((r, c)) = cell {
+                        params["cell"] = json!([r, c]);
+                    }
+                    surface.exec("text.edit", params)?;
+                    surface.exec(
+                        "text.select",
+                        json!({"anchor":slide_place(&item.text, from),"caret":slide_place(&item.text, to)}),
+                    )?;
+                }
                 match name {
                     "format_text" => {
                         for (command, value) in [
@@ -1437,6 +1810,12 @@ fn slide_step(surface: &mut dyn Surface, items: &[Item], action: &Action) -> Res
                         if let Some(size) = action.size {
                             surface.exec("format.size", json!({"size":size}))?;
                         }
+                        resize(
+                            surface,
+                            action,
+                            ("format.grow", "format.shrink"),
+                            &json!({}),
+                        )?;
                         if let Some(font) = &action.font {
                             surface.exec("format.font", json!({"family":font}))?;
                         }

@@ -146,6 +146,17 @@ fn facts(text: &str) -> Result<Vec<Fact>> {
     Ok(result)
 }
 
+/// Things a finished document should not contain, quoted as found.
+pub fn leftovers(text: &str) -> Result<Vec<String>> {
+    let unfinished = Regex::new(
+        r"(?i)\{\{[^}]*\}\}|\[(?:insert|enter|add|name|date|amount|address|tb[acd]|xx+|\.\.+|_+)[^\]]{0,40}\]|_{4,}|\b(?:TBC|TBA|TBD|TODO|FIXME|XXX+)\b|lorem ipsum|\?\?+|#(?:REF!|DIV/0!|VALUE!|NAME\?|NUM!|N/A)",
+    )?;
+    Ok(unfinished
+        .find_iter(text)
+        .map(|m| m.as_str().to_string())
+        .collect())
+}
+
 pub fn check_segment(src: &str, tgt: &str) -> Result<Vec<Value>> {
     let mut found = facts(tgt)?;
     let mut result = Vec::new();
@@ -215,5 +226,15 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn finds_unfinished_parts() {
+        let found = leftovers("Rent {{rent}} from [insert date], see TBC and ____ #REF! [Annex A]");
+        assert_eq!(
+            found.unwrap(),
+            ["{{rent}}", "[insert date]", "TBC", "____", "#REF!"]
+        );
+        assert!(leftovers("The rent is AED 5,000. Why?").unwrap().is_empty());
     }
 }

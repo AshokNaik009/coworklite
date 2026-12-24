@@ -1,0 +1,21 @@
+id = "handover-note"
+version = 1
+title = "Summarise for a manager"
+task = "check"
+model_role = "doer"
+thinking = false
+temperature = 0.2
+max_output_tokens = 700
+tools = []
+output_schema = "output.schema.json"
+checks = ["tags", "facts", "names", "terms"]
+max_retries = 1
+
+[when]
+segment_kinds = ["paragraph", "cell"]
+
+[context]
+max_terms = 10
+max_names = 10
+max_examples = 2
+neighbour_segments = 1

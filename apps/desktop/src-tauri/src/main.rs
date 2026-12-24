@@ -58,6 +58,24 @@ fn app_close(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+/// Open one of the app's own fixed addresses in the person's browser.
+fn browse(url: &'static str) -> Result<Value, String> {
+    let mut command = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/bin/open")
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    command
+        .arg(url)
+        .spawn()
+        .map_err(|_| format!("Open {url} in your browser."))?;
+    Ok(Value::Null)
+}
+
 async fn run(
     app: tauri::AppHandle,
     office: Office,
@@ -66,11 +84,28 @@ async fn run(
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if cmd == "voice_start" {
-            return voice::listen(&resources(&app)?, data["arabic"] == true).map(Value::String);
+            let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            let whisper = cl_models::installed(&cl_models::directory(&base), "speech");
+            return voice::listen(
+                &resources(&app)?,
+                data["arabic"] == true,
+                whisper.as_deref(),
+            )
+            .map(Value::String);
         }
         if cmd == "voice_stop" {
             voice::stop(data["cancel"] == true)?;
             return Ok(Value::Null);
+        }
+        if cmd == "provider_key_page" {
+            let id = data["provider"].as_str().unwrap_or_default();
+            return browse(cl_core::key_page(id).map_err(|e| e.to_string())?);
+        }
+        if cmd == "provider_list_models" {
+            // Waits on the network, so it stays out of the office lock too.
+            let id = data["provider"].as_str().unwrap_or_default();
+            let names = cl_core::provider_models(id).map_err(|e| e.to_string())?;
+            return Ok(names.into());
         }
         // Download and poll independently of the job and inference lock.
         if matches!(
@@ -81,7 +116,9 @@ async fn run(
             if cmd != "model_inventory" {
                 let source = if cmd == "model_install_file" {
                     Some(pick(|| {
-                        FileDialog::new().add_filter("Model", &["gguf"]).pick_file()
+                        FileDialog::new()
+                            .add_filter("Model", &["gguf", "bin"])
+                            .pick_file()
                     })?)
                 } else {
                     None
@@ -200,10 +237,13 @@ commands!(
     skill_preview,
     skill_import,
     chat_send,
+    chat_warm,
     chat_decide,
     run_undo,
     provider_save_key,
     provider_delete_key,
+    provider_key_page,
+    provider_list_models,
     model_inventory,
     model_download,
     model_install_file,

@@ -36,3 +36,9 @@ opt-level = 3
 
 [profile.dev.package.cl-models]
 opt-level = 3
+
+[profile.dev.package.cl-llm]
+opt-level = 3
+
+[profile.dev.package.llama-cpp-4]
+opt-level = 3

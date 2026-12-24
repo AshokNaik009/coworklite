@@ -7,6 +7,7 @@ const labels = {
   vision: ["Vision projector", "Reader companion"],
   doer: ["Default Doer", "Qwen3.5 9B"],
   large: ["Optional Doer", "Qwen3.5 27B · 32 GB RAM"],
+  speech: ["Speech to text", "Whisper medium · English and Arabic"],
 };
 type Model = {
   role: keyof typeof labels;
@@ -88,6 +89,7 @@ export function usePreferences(open: boolean, local: boolean) {
         {local
           ? "The Doer plans edits and answers questions. The Reader translates. Both run on this computer."
           : "Downloads available. This build has no inference engine."}{" "}
+        With Whisper downloaded, dictation uses it instead of macOS.{" "}
         Scan reading and the 27B Doer are not connected yet.
       </p>
       {models.map(({ role, size, state, downloaded }) => {

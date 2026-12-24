@@ -7,7 +7,15 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle } from "lucide-react";
-import { decode, editorFor, encode } from "./office";
+import { keepAwake } from "./awake";
+import {
+  decode,
+  editorFor,
+  encode,
+  readSelection,
+  restoreSelection,
+  type Selection,
+} from "./office";
 
 type Api = {
   request(method: string, params: object): Promise<unknown>;
@@ -16,6 +24,9 @@ export type EditorHandle = {
   request: Api["request"];
   /** The file as it stands in the editor, base64. */
   save(): Promise<string>;
+  select(raw: Selection["raw"]): Promise<void>;
+  /** Scroll as if the wheel had turned over this editor. */
+  scroll(turn: WheelEvent): void;
 };
 type Props = {
   id: string;
@@ -25,7 +36,25 @@ type Props = {
   onReady: () => void;
   /** Save was chosen inside the editor. */
   onSave: (data: string) => void;
+  onSelect?: (selection?: Selection) => void;
+  onScroll?: (turn: WheelEvent) => void;
+  /** Look, scroll and copy, but do not type. */
+  reading?: boolean;
 };
+
+/** The editors come without Arabic letters and would draw empty boxes. */
+async function addArabic(request: Api["request"]) {
+  for (const name of ["NotoSansArabic-Regular.ttf", "NotoSansArabic-Bold.ttf"]) {
+    const file = await fetch(`/fonts/${name}`);
+    if (!file.ok) throw new Error(`${name} is missing from this build.`);
+    const data = encode(new Uint8Array(await file.arrayBuffer()));
+    // Refused when the editor still has it from last time, which is fine.
+    await request("engine.execute", {
+      command: "font.add",
+      params: { name, data },
+    }).catch(() => undefined);
+  }
+}
 
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
@@ -37,11 +66,14 @@ export function Editor({
   onDirty,
   onReady,
   onSave,
+  onSelect,
+  onScroll,
+  reading,
 }: Props) {
   const frame = useRef<HTMLIFrameElement>(null);
   const waiting = useRef<((data: string) => void) | null>(null);
-  const events = useRef({ onDirty, onReady, onSave });
-  events.current = { onDirty, onReady, onSave };
+  const events = useRef({ onDirty, onReady, onSave, onSelect, onScroll });
+  events.current = { onDirty, onReady, onSave, onSelect, onScroll };
   const [file, setFile] = useState<{ name: string; data: string }>();
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
   const [error, setError] = useState("");
@@ -76,6 +108,33 @@ export function Editor({
   useImperativeHandle(ref, () => ({
     request: (method, params) => api().request(method, params),
     save,
+    select: async (raw) => {
+      if (app) await restoreSelection(app.id, (m, p) => api().request(m, p), raw);
+    },
+    scroll: (turn) => {
+      const page = frame.current?.contentWindow as typeof window | null;
+      const canvas = page?.document.querySelector("canvas");
+      if (!page || !canvas) return;
+      // The editor scrolls whatever is under the pointer, so put it there.
+      const at = {
+        clientX: canvas.clientWidth / 2,
+        clientY: canvas.clientHeight * 0.6,
+        bubbles: true,
+        cancelable: true,
+      };
+      canvas.dispatchEvent(
+        new page.PointerEvent("pointermove", { ...at, pointerType: "mouse" }),
+      );
+      canvas.dispatchEvent(new page.MouseEvent("mousemove", at));
+      canvas.dispatchEvent(
+        new page.WheelEvent("wheel", {
+          ...at,
+          deltaX: turn.deltaX,
+          deltaY: turn.deltaY,
+          deltaMode: turn.deltaMode,
+        }),
+      );
+    },
   }));
   useEffect(() => {
     let live = true;
@@ -94,6 +153,7 @@ export function Editor({
     if (!file || !app) return;
     let live = true;
     let opened = false;
+    let rest = () => {};
     const fail = (text: string) => {
       if (!live) return;
       setError(text);
@@ -101,6 +161,11 @@ export function Editor({
     };
     const open = async () => {
       const bytes = decode(file.data);
+      // GridCraft has no way to add a font.
+      if (app.id !== "gridcraft")
+        await addArabic((m, p) => api().request(m, p)).catch((e) =>
+          console.error(e),
+        );
       frame.current?.contentWindow?.postMessage(
         { type: `${app.id}:open`, name: file.name, bytes: bytes.buffer },
         location.origin,
@@ -137,7 +202,10 @@ export function Editor({
       )
         return;
       const message = event.data;
-      if (message?.type === `${app.id}:ready`) void open();
+      if (message?.type === `${app.id}:ready`) {
+        rest = keepAwake(frame.current!.contentWindow!);
+        void open();
+      }
       if (message?.type === `${app.id}:failed`) fail(String(message.error));
       if (message?.type === `${app.id}:dirty` && opened)
         events.current.onDirty(message.dirty === true);
@@ -155,10 +223,48 @@ export function Editor({
     }, 60000);
     return () => {
       live = false;
+      rest();
       clearTimeout(slow);
       window.removeEventListener("message", listen);
     };
   }, [file]);
+  // The editor is a page of our own, so its events can be heard from here.
+  useEffect(() => {
+    const page = frame.current?.contentWindow;
+    if (state !== "ready" || !page || !app) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const marked = () => {
+      if (!events.current.onSelect) return;
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        const found = await readSelection(app.id, (m, p) => api().request(m, p)).catch(
+          () => undefined,
+        );
+        events.current.onSelect?.(found);
+      }, 180);
+    };
+    const turned = (event: WheelEvent) => {
+      if (event.isTrusted && !event.ctrlKey) events.current.onScroll?.(event);
+    };
+    const typed = (event: KeyboardEvent) => {
+      const moving = /^(Arrow|Page|Home|End|Shift|Meta|Control|Alt)/.test(event.key);
+      const copying = (event.metaKey || event.ctrlKey) && /^[acf]$/i.test(event.key);
+      if (moving || copying) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    page.addEventListener("pointerup", marked, true);
+    page.addEventListener("keyup", marked, true);
+    page.addEventListener("wheel", turned, { capture: true, passive: true });
+    if (reading) page.addEventListener("keydown", typed, true);
+    return () => {
+      clearTimeout(timer);
+      page.removeEventListener("pointerup", marked, true);
+      page.removeEventListener("keyup", marked, true);
+      page.removeEventListener("wheel", turned, true);
+      page.removeEventListener("keydown", typed, true);
+    };
+  }, [state, reading]);
   return (
     <div className="editorFrame">
       {app && state !== "failed" && (

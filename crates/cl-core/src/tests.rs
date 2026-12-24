@@ -70,6 +70,13 @@ impl Office {
             .call("chat_send", json!({"id":job["id"],"text":text}), None)
             .unwrap()
     }
+    fn send_with(&mut self, job: &Value, text: &str, selection: Value, skill: &str) -> Value {
+        let mut data = json!({"id":job["id"],"text":text,"selection":selection});
+        if !skill.is_empty() {
+            data["skill"] = json!(skill);
+        }
+        self.engine.call("chat_send", data, None).unwrap()
+    }
     fn run(&mut self, job: &Value) -> Result<Value> {
         self.engine
             .call("chat_decide", json!({"id":job["id"],"allow":true}), None)
@@ -111,7 +118,7 @@ fn imported_word_file_is_edited_and_saved_back_with_its_letterhead() {
         .collect();
     assert_eq!(headings, ["Parties", "Rent and payment"]);
 
-    let plan = o.send(&job, "Make all headings bold and 16 point");
+    let plan = o.send(&job, "Make the section names stand out, 16 point");
     assert!(
         plan["plan"].as_str().unwrap().contains("Rent and payment"),
         "{plan}"
@@ -354,4 +361,159 @@ fn new_drafts_use_the_office_letterhead() {
     let draft = snapshot(&read(&o.engine.path(&stored).unwrap()).unwrap(), main).unwrap();
     let paper = snapshot(&read(&paper).unwrap(), main).unwrap();
     assert_eq!(paper.losses(&draft), Vec::<String>::new());
+}
+
+/// The marks an editor reports when these words are selected.
+fn mark(items: &[Item], words: &str) -> Value {
+    for (block, item) in items.iter().enumerate() {
+        if let Some(from) = item.text.find(words) {
+            let end = |off| json!({"story":"body","path":[block],"off":off});
+            return json!({"anchor":end(from + words.len()),"focus":end(from)});
+        }
+    }
+    panic!("{words} not found")
+}
+
+#[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn selected_text_is_formatted_without_a_model_and_nothing_else_changes() {
+    let mut o = office(vec![
+        json!({"about":"","kind":"edit","message":"","actions":[
+            {"action":"rewrite","quote":"AED 5,000","targets":["selection"],"text":"AED 6,000"}]}),
+        json!({"about":"","kind":"edit","message":"","actions":[
+            {"action":"replace_text","find":"Reference","replace":"Ref","targets":["all"]}]}),
+        json!({"about":"","kind":"edit","message":"","actions":[
+            {"action":"format_text","targets":["headings"],"bold":true}]}),
+        json!({"about":"","kind":"edit","message":"","actions":[
+            {"action":"format_text","targets":["headings"],"bold":true}]}),
+    ]);
+    let (_, job) = o.add("imported.docx");
+    let items = o.items(&job);
+    let marks = mark(&items, "AED 5,000");
+    // No scripted reply is used up: these words need no model.
+    for text in [
+        "make it bold",
+        "Increase the font size.",
+        "red and italic please",
+    ] {
+        let plan = o.send_with(&job, text, marks.clone(), "");
+        assert_eq!(plan["small"], true, "{text}: {plan}");
+        o.run(&job).unwrap();
+    }
+    assert!(o.seen.lock().unwrap().is_empty());
+    let job = o
+        .engine
+        .call("job_get", json!({"id":job["id"]}), None)
+        .unwrap();
+    assert_eq!(o.items(&job), items, "formatting must not change any text");
+
+    // Words change only inside the selection, and only after a yes.
+    let plan = o.send_with(&job, "raise this by a thousand", marks.clone(), "");
+    assert_eq!(plan["small"], false, "{plan}");
+    let job = o.run(&job).unwrap();
+    let after = o.items(&job);
+    let changed: Vec<_> = items
+        .iter()
+        .zip(&after)
+        .filter(|(a, b)| a.text != b.text)
+        .collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(
+        changed[0].1.text,
+        changed[0].0.text.replacen("AED 5,000", "AED 6,000", 1)
+    );
+
+    // "all" means all of the selection, and headings are outside it.
+    let marks = mark(&after, "AED 6,000");
+    let refused = o.send_with(&job, "shorten reference", marks.clone(), "");
+    assert!(refused.get("plan").is_none(), "{refused}");
+    let last = refused["job"]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["role"], "notice");
+    // A selection that no longer fits the file is refused.
+    let stale = json!({"anchor":{"story":"body","path":[1],"off":99998},"focus":{"story":"body","path":[1],"off":99999}});
+    let refused = o.send_with(&job, "make it bold", stale, "");
+    assert!(refused.get("plan").is_none(), "{refused}");
+}
+
+#[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn selections_work_in_workbooks_and_slides() {
+    let mut o = office(vec![]);
+    let (_, job) = o.add("book.xlsx");
+    let items = o.items(&job);
+    let sheet = items[0].id.split('!').next().unwrap().to_string();
+    let marks = json!({"sheet":sheet,"range":"A1:B2"});
+    let plan = o.send_with(&job, "make it bold and bigger", marks, "");
+    assert_eq!(plan["small"], true, "{plan}");
+    let job = o.run(&job).unwrap();
+    assert_eq!(o.items(&job), items);
+
+    let (_, job) = o.add("deck.pptx");
+    let items = o.items(&job);
+    let item = items.iter().find(|i| i.id.starts_with("s1.")).unwrap();
+    let shape: u64 = item.id.split('.').nth(1).unwrap().parse().unwrap();
+    let marks = json!({"slide":0,"shapes":[],"text":{"shape":shape,"anchor":[0,0],"caret":[0,4],"notes":false}});
+    let plan = o.send_with(&job, "underline this", marks, "");
+    assert_eq!(plan["small"], true, "{plan}");
+    let job = o.run(&job).unwrap();
+    assert_eq!(o.items(&job), items);
+}
+
+#[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn skills_rewrite_with_facts_kept_and_check_without_changing() {
+    let mut o = office(vec![
+        json!({"target":"The deposit is now AED 9,000."}),
+        json!({"target":"- The end date is before the start date."}),
+    ]);
+    let (_, job) = o.add("imported.docx");
+    let items = o.items(&job);
+    // The rewrite would change an amount, so code refuses it.
+    let marks = mark(&items, "The deposit is AED 5,000.");
+    let plan = o.send_with(&job, "", marks, "plain-rewrite");
+    assert_eq!(plan["small"], false, "{plan}");
+    let error = o.run(&job).unwrap_err().to_string();
+    assert!(
+        error.contains("5,000") || error.contains("9,000"),
+        "{error}"
+    );
+    let report = o.send_with(&job, "", Value::Null, "check-before-sending");
+    let last = report["job"]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    let text = last["text"].as_str().unwrap();
+    assert!(
+        text.contains("Checked by the app") && text.contains("end date"),
+        "{text}"
+    );
+    assert_eq!(o.items(&job), items);
+}
+
+#[test]
+fn only_plain_formatting_skips_the_model() {
+    let items = vec![];
+    let document = Document {
+        ext: "docx",
+        items: &items,
+        sheets: &[],
+        selected: None,
+    };
+    for text in [
+        "don't make the headings bold",
+        "make the headings bold and change the rent",
+        "make it bold",
+        "bold",
+        "make the headings shorter",
+        "what is bold",
+    ] {
+        assert!(agent::quick(&document, text).unwrap().is_none(), "{text}");
+    }
 }

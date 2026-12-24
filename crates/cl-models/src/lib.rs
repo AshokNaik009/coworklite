@@ -11,7 +11,7 @@ use std::time::Duration;
 
 // Developer builds use a reviewed, compile-time allowlist. No mutable JSON
 // or environment variable can select a different hash.
-const WEIGHTS: [(&str, &str, u64, &str); 4] = [
+const WEIGHTS: [(&str, &str, u64, &str); 5] = [
     (
         "reader",
         "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf",
@@ -35,6 +35,12 @@ const WEIGHTS: [(&str, &str, u64, &str); 4] = [
         "Qwen3.5-27B-Q4_K_M.gguf",
         16740812704,
         "84b5f7f112156d63836a01a69dc3f11a6ba63b10a23b8ca7a7efaf52d5a2d806",
+    ),
+    (
+        "speech",
+        "ggml-medium.bin",
+        1533763059,
+        "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
     ),
 ];
 
@@ -73,6 +79,14 @@ pub fn inventory(dir: &Path) -> Value {
             })
             .collect(),
     )
+}
+
+/// The file of a model that has been downloaded. Installing checked its hash.
+pub fn installed(dir: &Path, role: &str) -> Option<PathBuf> {
+    let (_, name, size, _) = WEIGHTS.iter().find(|w| w.0 == role)?;
+    let file = dir.join(name);
+    let meta = file.symlink_metadata().ok()?;
+    (meta.is_file() && meta.len() == *size).then_some(file)
 }
 
 fn copy_exact(mut input: impl Read, mut output: impl Write, remaining: u64) -> Result<()> {
@@ -123,10 +137,11 @@ pub fn install(dir: &Path, role: &str, source: Option<&Path>) -> Result<()> {
         .ok_or("Unknown model")?;
     let upstream = match role {
         "reader" | "vision" => {
-            "gemma-4-E4B-it-qat-GGUF/resolve/8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265"
+            "unsloth/gemma-4-E4B-it-qat-GGUF/resolve/8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265"
         }
-        "doer" => "Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5",
-        "large" => "Qwen3.5-27B-GGUF/resolve/3221f178a6b842d04f1fb42f1c413534adcc0a6a",
+        "doer" => "unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5",
+        "large" => "unsloth/Qwen3.5-27B-GGUF/resolve/3221f178a6b842d04f1fb42f1c413534adcc0a6a",
+        "speech" => "ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1",
         _ => return Err("Unknown model".into()),
     };
     fs::create_dir_all(dir)?;
@@ -137,7 +152,7 @@ pub fn install(dir: &Path, role: &str, source: Option<&Path>) -> Result<()> {
     if let Some(path) = source {
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.len() != *size {
-            return Err("Select the matching GGUF file.".into());
+            return Err("Select the matching model file.".into());
         }
     }
     let part = dir.join(format!("{name}.part"));
@@ -160,7 +175,7 @@ pub fn install(dir: &Path, role: &str, source: Option<&Path>) -> Result<()> {
     if let Some(path) = source {
         copy_exact(File::open(path)?, &mut file, *size)?;
     } else {
-        let url = format!("https://huggingface.co/unsloth/{upstream}/{name}");
+        let url = format!("https://huggingface.co/{upstream}/{name}");
         let client = Client::builder()
             .https_only(true)
             .connect_timeout(Duration::from_secs(20))

@@ -34,6 +34,8 @@ import {
   Settings2,
   ShieldCheck,
   Sparkles,
+  TextSelect,
+  ExternalLink,
   Undo2,
   Upload,
   X,
@@ -44,8 +46,10 @@ import "@fontsource/space-mono/latin-400.css";
 import "@fontsource-variable/noto-sans-arabic";
 import "./style.css";
 import "./theme.css";
+import { keepAwake } from "./awake";
+import { Compare } from "./Compare";
 import { Editor, type EditorHandle } from "./Editor";
-import { editorFor, extensionOf } from "./office";
+import { editorFor, extensionOf, type Selection } from "./office";
 import { Guide } from "./Guide";
 import { usePreferences } from "./preferences";
 import { fieldNames, fillPreview, skillFiles } from "./fields";
@@ -65,6 +69,7 @@ type Skill = {
   checks: string[];
   temperature: number;
   max_output_tokens: number;
+  task?: string;
 };
 type Job = {
   id: string;
@@ -78,6 +83,7 @@ type Job = {
   skill: string;
   model: string;
   cloud: boolean;
+  provider: string;
   source: string;
   status: string;
   origin: string | null;
@@ -93,11 +99,12 @@ type Workspace = {
   templates: Template[];
   skills: Skill[];
   jobs: Job[];
-  provider: string;
+  providers: Provider[];
   local: boolean;
   letterhead: boolean;
 };
-type Panel = "templates" | "skills" | "jobs" | "editor" | "guide";
+type Provider = { id: string; name: string; local: boolean };
+type Panel = "templates" | "skills" | "jobs" | "editor" | "guide" | "compare";
 type Modal =
   | "create"
   | "use"
@@ -194,7 +201,7 @@ function App() {
     templates: [],
     skills: [],
     jobs: [],
-    provider: "",
+    providers: [],
     local: false,
     letterhead: false,
   });
@@ -237,6 +244,14 @@ function App() {
     [plan, setPlan] = useState(""),
     [asked, setAsked] = useState("");
   const [review, setReview] = useState(false);
+  // The document comes first; the Assistant slides in when it is wanted.
+  const [assistant, setAssistant] = useState(false);
+  const [selection, setSelection] = useState<Selection>();
+  const [using, setUsing] = useState<Skill>();
+  const [picking, setPicking] = useState(false);
+  const [providerId, setProviderId] = useState("");
+  const [names, setNames] = useState<string[]>([]);
+  const compare = useRef<{ flush(): Promise<void> }>(null);
   const input = useRef<HTMLInputElement>(null),
     chat = useRef<HTMLDivElement>(null);
   const t = (en: string, ar: string) => (arabic ? ar : en);
@@ -244,6 +259,18 @@ function App() {
   const extension = extensionOf(current?.document ?? "") ?? "docx";
   const editorName = editorFor(`.${extension}`)?.name;
   const word = extension === "docx";
+  const provider = ws.providers.find(
+    // Jobs from before the choice of provider used OpenAI.
+    (p) => p.id === (current?.provider || "openai"),
+  );
+  const chosen = ws.providers.find((p) => p.id === providerId);
+  const attached = selection && !selection.offer ? selection : undefined;
+  const taskName = (s: Skill) =>
+    s.task === "rewrite"
+      ? t("Rewrite", "إعادة صياغة")
+      : s.task === "check"
+        ? t("Check", "فحص")
+        : t("Translate", "ترجمة");
   const unsaved = !!current && (dirty || current.saved !== current.revision);
   const preferences = usePreferences(modal === "settings", ws.local);
   const visible = (text: string) =>
@@ -299,8 +326,17 @@ function App() {
     setDirty(false);
     setLoaded((n) => n + 1);
   };
-  const bridge = useRef({ flush });
-  bridge.current = { flush };
+  const keep = async () => {
+    if (panel === "compare") await compare.current?.flush();
+    else await flush();
+  };
+  const bridge = useRef({ keep });
+  bridge.current = { keep };
+  // Load the model and let it read the file while the person is still typing.
+  useEffect(() => {
+    if (assistant && ready && current && !current.cloud && ws.local)
+      void call("chat_warm", { id: current.id, live: true }).catch(() => {});
+  }, [assistant, ready, current?.id, current?.revision]);
   useEffect(() => {
     type Request = {
       closing?: boolean;
@@ -312,7 +348,7 @@ function App() {
     page.onmessage = async ({ closing, id, method, params }) => {
       if (closing) {
         try {
-          await bridge.current.flush();
+          await bridge.current.keep();
           await invoke("app_close");
         } catch (e) {
           setError(`${e}. Your last edits are not kept. Close again to quit.`);
@@ -342,9 +378,9 @@ function App() {
     setFiles({});
   };
   const leave = (next: Panel) =>
-    dirty
+    dirty || panel === "compare"
       ? perform(async () => {
-          await flush();
+          await keep();
           navigate(next);
           await reload();
         })
@@ -357,6 +393,11 @@ function App() {
     setPlan("");
     setAsked("");
     setPrompt("");
+    setSelection(undefined);
+    setUsing(undefined);
+    setPicking(false);
+    setAssistant(false);
+    if (next === "compare") setCollapsed(true);
   };
   const open = (j: Job) => {
     show(j);
@@ -411,22 +452,48 @@ function App() {
     setModel(current?.model || "");
     setSkillId(current?.skill || "");
     setModal("settings");
-    void perform(async () =>
-      setHint((await call<{ hint: string }>("model_status")).hint || ""),
+    pickProvider(
+      current?.cloud ? current.provider || "openai" : ws.providers[0]?.id,
     );
   };
-  const send = (text: string) =>
+  const pickProvider = (id: string) => {
+    setProviderId(id);
+    setNames([]);
+    setKey("");
+    setHint("");
+    void perform(async () =>
+      setHint(
+        (await call<{ hint: string }>("model_status", { provider: id })).hint ||
+          "",
+      ),
+    );
+  };
+  const send = (text: string, skill = using) =>
     perform(async () => {
-      if (!current || !text.trim()) return;
-      setAsked(text);
+      if (!current || (!text.trim() && !skill)) return;
+      const about = attached;
+      setAsked([skill && `/${skill.title}`, text].filter(Boolean).join("\n"));
       setPrompt("");
+      setPicking(false);
       try {
         await flush();
-        const r = await call<{ plan?: string; job?: Job }>("chat_send", {
-          id: current.id,
-          text,
-        });
-        if (r.plan) setPlan(r.plan);
+        const r = await call<{ plan?: string; small?: boolean; job?: Job }>(
+          "chat_send",
+          {
+            id: current.id,
+            text,
+            selection: about?.raw ?? null,
+            skill: skill?.id,
+            live: ready,
+          },
+        );
+        setUsing(undefined);
+        // Formatting only what the person selected needs no second click.
+        if (r.plan && r.small) {
+          await carryOut(true);
+          if (about)
+            await editor.current?.select(about.raw).catch(() => undefined);
+        } else if (r.plan) setPlan(r.plan);
         else {
           setAsked("");
           setJob(r.job);
@@ -506,37 +573,44 @@ function App() {
       setListening(false);
     }
   };
+  const carryOut = async (allow: boolean) => {
+    setPlan("");
+    if (!allow) setAsked("");
+    const live = ready;
+    try {
+      const j = await call<Job>("chat_decide", {
+        id: current?.id,
+        allow,
+        live,
+      });
+      if (!allow) return;
+      // The open editor already holds the result it was watched making.
+      if (live) {
+        setJob(j);
+        setDirty(false);
+      } else show(j);
+      await reload();
+      setNotice(t("Done. Undo is available.", "تم. يمكنك التراجع."));
+    } catch (e) {
+      // Drop a half-finished edit and show the last good version.
+      show(await call<Job>("job_get", { id: current?.id }));
+      setSelection(undefined);
+      throw e;
+    } finally {
+      setAsked("");
+      setProgress("");
+    }
+  };
   const decide = (allow: boolean) =>
     perform(async () => {
-      setPlan("");
-      if (!allow) setAsked("");
-      const live = ready;
-      try {
-        const j = await call<Job>("chat_decide", {
-          id: current?.id,
-          allow,
-          live,
-        });
-        if (!allow) return;
-        // The open editor already holds the result it was watched making.
-        if (live) {
-          setJob(j);
-          setDirty(false);
-        } else show(j);
-        await reload();
-        setNotice(t("Done. Undo is available.", "تم. يمكنك التراجع."));
-      } catch (e) {
-        // Drop a half-finished edit and show the last good version.
-        show(await call<Job>("job_get", { id: current?.id }));
-        throw e;
-      } finally {
-        setAsked("");
-        setProgress("");
-      }
+      await carryOut(allow);
+      // The words changed, so the old marks no longer mean anything.
+      if (allow) setSelection(undefined);
     });
   const tabs: [Panel, typeof FileText, string][] = [
     ["jobs", FolderOpen, t("Jobs", "المهام")],
     ["templates", LayoutTemplate, t("Templates", "القوالب")],
+    ["compare", Languages, t("Translation mode", "وضع الترجمة")],
     ["skills", Layers3, t("Skills", "المهارات")],
     ["guide", BookOpen, t("Guide", "الدليل")],
   ];
@@ -549,7 +623,7 @@ function App() {
     panel === "templates"
       ? t("Document templates", "قوالب المستندات")
       : panel === "skills"
-        ? t("Translation skills", "مهارات الترجمة")
+        ? t("Skills", "المهارات")
         : trash
           ? t("Trash", "المهملات")
           : t("All jobs", "جميع المهام");
@@ -607,7 +681,7 @@ function App() {
               onClick={() =>
                 perform(async () => {
                   if (current?.id === j.id) return;
-                  await flush();
+                  await keep();
                   open(await call<Job>("job_get", { id: j.id }));
                 })
               }
@@ -656,7 +730,15 @@ function App() {
           <span className={"privacy " + (current?.cloud ? "cloud" : "")}>
             {current?.cloud ? <Cloud /> : <Monitor />}
             {current?.cloud
-              ? `Sending to ${ws.provider}`
+              ? provider?.local
+                ? t(
+                    `${provider.name} on this computer`,
+                    `${provider.name} على هذا الجهاز`,
+                  )
+                : t(
+                    `Sending to ${provider?.name}`,
+                    `الإرسال إلى ${provider?.name}`,
+                  )
               : t("On this computer", "على هذا الجهاز")}
           </span>
           {current ? (
@@ -716,6 +798,17 @@ function App() {
                 setValues(example);
               } else navigate("templates");
             }}
+          />
+        ) : panel === "compare" ? (
+          <Compare
+            ref={compare}
+            arabic={arabic}
+            jobs={ws.jobs}
+            busy={busy}
+            perform={perform}
+            onChanged={reload}
+            onNotice={setNotice}
+            onOpen={async (id) => open(await call<Job>("job_get", { id }))}
           />
         ) : !current ? (
           <div className="scroll">
@@ -979,8 +1072,8 @@ function App() {
                 <>
                   <p>
                     {t(
-                      "Save a translation brief once, then select it in a job’s settings.",
-                      "اختر تعليمات الترجمة من إعدادات المهمة.",
+                      "A skill is a brief you write once and reuse. Open a document, then type / in the Assistant to rewrite, check or translate with one.",
+                      "المهارة تعليمات تكتبها مرة وتستخدمها دائماً. افتح مستنداً واكتب / في المساعد لإعادة الصياغة أو الفحص أو الترجمة.",
                     )}
                   </p>
                   {ws.skills
@@ -1005,7 +1098,7 @@ function App() {
                           </p>
                         </div>
                         <div className="spacer" />
-                        <span className="pill">Reader</span>
+                        <span className="pill">{taskName(s)}</span>
                         <ChevronRight />
                       </button>
                     ))}
@@ -1050,6 +1143,15 @@ function App() {
                   {t("Review", "مراجعة")}
                 </button>
                 <div className="spacer" />
+                <button
+                  className={"assistantToggle " + (assistant ? "chosen" : "")}
+                  aria-expanded={assistant}
+                  disabled={!!plan || listening}
+                  onClick={() => setAssistant(!assistant)}
+                >
+                  <Sparkles />
+                  {t("Assistant", "المساعد")}
+                </button>
                 {current.previous && (
                   <button disabled={busy || !!plan} onClick={undo}>
                     <Undo2 />
@@ -1065,6 +1167,7 @@ function App() {
                   arabic={arabic}
                   onDirty={setDirty}
                   onReady={() => setReady(true)}
+                  onSelect={setSelection}
                   onSave={(data) =>
                     void perform(() => saveRef.current(false, false, data))
                   }
@@ -1117,7 +1220,14 @@ function App() {
                   </div>
                 )}
               </div>
+              {!assistant && attached && !review && (
+                <button className="askThis" onClick={() => setAssistant(true)}>
+                  <Sparkles />
+                  {t("Ask about this selection", "اسأل عن النص المحدد")}
+                </button>
+              )}
             </section>
+            {assistant && (
             <section className="chat">
               <div className="toolbar" inert={listening}>
                 <Sparkles />
@@ -1130,14 +1240,22 @@ function App() {
                 >
                   <Settings2 />
                 </button>
+                <button
+                  className="icon"
+                  aria-label={t("Close Assistant", "إغلاق المساعد")}
+                  disabled={!!plan}
+                  onClick={() => setAssistant(false)}
+                >
+                  <X />
+                </button>
               </div>
               <div className="messages" ref={chat} inert={listening}>
                 <Mark />
                 <h3>{t("How can I help?", "كيف يمكنني المساعدة؟")}</h3>
                 <p>
                   {t(
-                    "Ask for any edit or ask about this file. You’ll see a plan before anything changes.",
-                    "سأعرض خطة قبل تعديل المسودة.",
+                    "Ask for any edit, or select text first and say what to do with it. Formatting a selection happens at once. For anything else you see a plan first.",
+                    "اطلب أي تعديل أو حدد نصاً أولاً ثم اطلب ما تريد. ينفذ تنسيق النص المحدد فوراً وتظهر خطة قبل أي تغيير آخر.",
                   )}
                 </p>
                 <div className="suggestions">
@@ -1223,12 +1341,90 @@ function App() {
                     </button>
                   </div>
                 )}
+                {picking && (
+                  <div className="skillMenu" role="listbox">
+                    {ws.skills.map((s) => (
+                      <button
+                        key={s.id}
+                        role="option"
+                        aria-selected={using?.id === s.id}
+                        onClick={() => {
+                          setUsing(s);
+                          setPicking(false);
+                          if (prompt.startsWith("/")) setPrompt("");
+                        }}
+                      >
+                        <span className="pill">{taskName(s)}</span>
+                        <span dir="auto">{s.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {(selection || using) && (
+                  <div className="attached">
+                    {using && (
+                      <span className="chip">
+                        <Layers3 />
+                        <span dir="auto">{using.title}</span>
+                        <button
+                          aria-label={t("Remove skill", "إزالة المهارة")}
+                          onClick={() => setUsing(undefined)}
+                        >
+                          <X />
+                        </button>
+                      </span>
+                    )}
+                    {selection &&
+                      (selection.offer ? (
+                        <button
+                          className="chip offer"
+                          onClick={() =>
+                            setSelection({ ...selection, offer: false })
+                          }
+                        >
+                          <Plus />
+                          {t("Use", "استخدم")} <bdi>{selection.label}</bdi>
+                        </button>
+                      ) : (
+                        <span className="chip" title={selection.label}>
+                          <TextSelect />
+                          <span dir="auto">{selection.label}</span>
+                          <button
+                            aria-label={t("Remove selection", "إزالة التحديد")}
+                            disabled={!!plan || busy}
+                            onClick={() => setSelection(undefined)}
+                          >
+                            <X />
+                          </button>
+                        </span>
+                      ))}
+                  </div>
+                )}
                 <textarea
-                  placeholder={t("Ask for an edit…", "اطلب تعديلاً…")}
+                  placeholder={
+                    using
+                      ? t(
+                          "Add a note, or just press Send",
+                          "أضف ملاحظة أو اضغط إرسال",
+                        )
+                      : attached
+                        ? t(
+                            "What should happen to the selection?",
+                            "ماذا تريد أن تفعل بالنص المحدد؟",
+                          )
+                        : t(
+                            "Ask for an edit, or type / for a skill",
+                            "اطلب تعديلاً أو اكتب / لاختيار مهارة",
+                          )
+                  }
                   value={prompt}
                   disabled={!!plan || busy || listening}
-                  onChange={(e) => setPrompt(e.target.value)}
+                  onChange={(e) => {
+                    setPrompt(e.target.value);
+                    setPicking(e.target.value === "/");
+                  }}
                   onKeyDown={(e) => {
+                    if (e.key === "Escape") setPicking(false);
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
                       void send(prompt);
@@ -1236,9 +1432,13 @@ function App() {
                   }}
                 />
                 <div className="row">
-                  <button onClick={settings} disabled={listening}>
-                    <Languages />
-                    {t("Skill", "مهارة")}
+                  <button
+                    onClick={() => setPicking(!picking)}
+                    aria-expanded={picking}
+                    disabled={!!plan || busy || listening}
+                  >
+                    <Layers3 />
+                    {t("Skills", "المهارات")}
                     <ChevronDown />
                   </button>
                   <div className="spacer" />
@@ -1265,7 +1465,9 @@ function App() {
                   <button
                     className="primary icon"
                     aria-label="Send"
-                    disabled={!!plan || !prompt.trim() || busy || listening}
+                    disabled={
+                      !!plan || (!prompt.trim() && !using) || busy || listening
+                    }
                     onClick={() => send(prompt)}
                   >
                     <ArrowUp />
@@ -1275,14 +1477,15 @@ function App() {
               <div className="mode">
                 {t(
                   current.cloud
-                    ? `Assistant: ${ws.provider} · Draft only`
+                    ? `Assistant: ${provider?.name} · Draft only`
                     : "Assistant: on this computer · Draft only",
                   current.cloud
-                    ? `المساعد: ${ws.provider} · مسودة فقط`
+                    ? `المساعد: ${provider?.name} · مسودة فقط`
                     : "المساعد: على هذا الجهاز · مسودة فقط",
                 )}
               </div>
             </section>
+            )}
           </div>
         )}
       </main>
@@ -1431,7 +1634,12 @@ function App() {
                 }
                 if (modal === "settings") {
                   if (key) {
-                    setHint(await call<string>("provider_save_key", { key }));
+                    setHint(
+                      await call<string>("provider_save_key", {
+                        provider: providerId,
+                        key,
+                      }),
+                    );
                     setKey("");
                   }
                   if (current) {
@@ -1440,6 +1648,7 @@ function App() {
                       skill: skillId,
                       model,
                       cloud,
+                      provider: providerId,
                       consent: cloud,
                     });
                     setJob(updated);
@@ -1664,7 +1873,7 @@ function App() {
               <>
                 {preferences.appearance}
                 {preferences.library}
-                <h3>{current ? "Job preferences" : "Cloud provider"}</h3>
+                <h3>{current ? "This job" : "Your own AI account"}</h3>
                 {current && (
                   <label>
                     Translation skill
@@ -1672,7 +1881,9 @@ function App() {
                       value={skillId}
                       onChange={(e) => setSkillId(e.target.value)}
                     >
-                      {ws.skills.map((x) => (
+                      {ws.skills
+                        .filter((x) => (x.task ?? "translate") === "translate")
+                        .map((x) => (
                         <option value={x.id} key={x.id}>
                           {x.title}
                         </option>
@@ -1680,9 +1891,48 @@ function App() {
                     </select>
                   </label>
                 )}
+                <div className="providers" role="radiogroup" aria-label="AI provider">
+                  {ws.providers.map((p) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      key={p.id}
+                      aria-checked={p.id === providerId}
+                      className={p.id === providerId ? "chosen" : ""}
+                      onClick={() => {
+                        pickProvider(p.id);
+                        setModel("");
+                        setCloud(false);
+                      }}
+                    >
+                      {p.name}
+                      <small>
+                        {p.local
+                          ? "Runs on this computer"
+                          : p.id === "openrouter"
+                            ? "One key, many models"
+                            : "Your own key"}
+                      </small>
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() =>
+                    perform(async () => {
+                      await call("provider_key_page", { provider: providerId });
+                    })
+                  }
+                >
+                  {chosen?.local
+                    ? "How to start the LM Studio server"
+                    : `Get a key from ${chosen?.name}`}
+                  <ExternalLink />
+                </button>
                 <label>
                   <span>
-                    <KeyRound /> {ws.provider} API key
+                    <KeyRound /> {chosen?.name} API key
                   </span>
                   <input
                     autoComplete="off"
@@ -1690,7 +1940,9 @@ function App() {
                     placeholder={
                       hint
                         ? "Saved ····" + hint
-                        : "Optional · stored in system keychain"
+                        : chosen?.local
+                          ? "Only if you turned on authentication"
+                          : "Stored in the system keychain"
                     }
                     value={key}
                     onChange={(e) => setKey(e.target.value)}
@@ -1702,7 +1954,9 @@ function App() {
                     className="link"
                     onClick={() =>
                       perform(async () => {
-                        await call("provider_delete_key");
+                        await call("provider_delete_key", {
+                          provider: providerId,
+                        });
                         setHint("");
                         setCloud(false);
                         setKey("");
@@ -1719,19 +1973,54 @@ function App() {
                       <input
                         value={model}
                         onChange={(e) => setModel(e.target.value)}
-                        placeholder="Enter model ID"
+                        placeholder="Model name"
+                        list="modelNames"
                         required={cloud}
                       />
+                      <datalist id="modelNames">
+                        {names.map((n) => (
+                          <option value={n} key={n} />
+                        ))}
+                      </datalist>
                     </label>
+                    <button
+                      type="button"
+                      className="link"
+                      disabled={busy || (!hint && !key && !chosen?.local)}
+                      onClick={() =>
+                        perform(async () => {
+                          if (key) {
+                            setHint(
+                              await call<string>("provider_save_key", {
+                                provider: providerId,
+                                key,
+                              }),
+                            );
+                            setKey("");
+                          }
+                          const found = await call<string[]>(
+                            "provider_list_models",
+                            { provider: providerId },
+                          );
+                          setNames(found);
+                          if (found.length === 1) setModel(found[0]);
+                          setNotice(`${found.length} models found`);
+                        })
+                      }
+                    >
+                      {names.length
+                        ? `${names.length} models · type to search`
+                        : "Load the list of models"}
+                    </button>
                     <label className="consent">
                       <input
                         type="checkbox"
                         checked={cloud}
                         onChange={(e) => setCloud(e.target.checked)}
                       />
-                      Text from this job will be sent to {ws.provider} for
-                      edits and translation. Check
-                      that your client allows this.
+                      {chosen?.local
+                        ? `Use ${chosen.name} for edits and translation in this job. It runs on this computer.`
+                        : `Text from this job will be sent to ${chosen?.name}. Check that your client allows this.`}
                     </label>
                   </>
                 )}
@@ -1789,4 +2078,5 @@ function App() {
     </div>
   );
 }
+keepAwake(window);
 createRoot(document.getElementById("root")!).render(<App />);

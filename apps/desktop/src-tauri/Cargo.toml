@@ -17,6 +17,7 @@ rfd = "=0.18.0"
 
 # Only for the scripted test build, see src/selftest.rs. Versions follow Tauri's.
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "=0.6.5", optional = true }
 block2 = { version = "=0.6.2", optional = true }
 objc2-app-kit = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSImage"] }
 objc2-foundation = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "NSData"] }
@@ -26,4 +27,4 @@ objc2-web-kit = { version = "=0.3.2", optional = true, default-features = false,
 default = ["custom-protocol", "local"]
 custom-protocol = ["tauri/custom-protocol"]
 local = ["cl-core/local"]
-selftest = ["dep:block2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-web-kit"]
+selftest = ["dep:objc2", "dep:block2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-web-kit"]

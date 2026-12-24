@@ -275,7 +275,7 @@ pub fn snapshot(bytes: &[u8], main: &str) -> Result<Snapshot> {
             if parts.insert(name, data).is_some() {
                 return Err("duplicate Office part".into());
             }
-        } else if lower.contains("/media/") {
+        } else if lower.contains("/media/") && !lower.ends_with('/') {
             result.images.push(Sha256::digest(&data).into());
         }
     }

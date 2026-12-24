@@ -5,7 +5,7 @@ use files::OfficeFormat;
 
 use agent::{Document, Outcome};
 pub use cl_craft::Surface;
-use cl_craft::actions::{self, Action, Item};
+use cl_craft::actions::{self, Action, Item, Selected};
 use cl_craft::{Headless, WordAction, package::snapshot, slide_image, word};
 use cl_store::Store;
 pub use cl_types::Result;
@@ -27,8 +27,14 @@ pub struct Engine {
     pending: Option<Pending>,
     window: Option<Box<dyn Surface + Send>>,
     planner: Option<Planner>,
-    #[cfg(feature = "local")]
-    active_model: Option<String>,
+}
+
+/// What a request came to.
+enum Reply {
+    /// Changes to approve, in words, and whether they are small enough to run
+    /// without asking.
+    Plan(Edit, String, bool),
+    Say(String),
 }
 
 /// Stands in for the model in tests: messages and schema in, reply out.
@@ -39,13 +45,25 @@ pub fn shutdown() {
     #[cfg(feature = "local")]
     cl_llm::local::shutdown();
 }
+pub fn key_page(provider: &str) -> Result<&'static str> {
+    cl_llm::key_page(provider)
+}
+/// Asks the provider, with the saved key, which models this account has.
+pub fn provider_models(provider: &str) -> Result<Vec<String>> {
+    cl_llm::models(provider)
+}
 pub fn stop() {
     cl_llm::cancel();
 }
 
 #[cfg(feature = "local")]
 pub fn load_verified(dir: &Path, role: &str) -> Result<String> {
-    cl_llm::local::load(role, cl_models::weight(dir, role)?)
+    cl_llm::local::load_model(role, locate(dir, role), true)
+}
+#[cfg(feature = "local")]
+fn locate(dir: &Path, role: &str) -> cl_llm::local::Locate {
+    let (dir, role) = (dir.to_path_buf(), role.to_string());
+    Box::new(move || cl_models::weight(&dir, &role))
 }
 
 /// A plan the person has not answered yet, tied to the revision it was made for.
@@ -65,7 +83,24 @@ enum Edit {
         expected: Vec<Item>,
         deletes: bool,
     },
-    Translate,
+    /// Run a skill over the text, one part at a time.
+    Skill {
+        skill: Box<Skill>,
+        parts: Vec<Item>,
+        actions: Vec<Action>,
+        wish: String,
+    },
+}
+
+/// One chat request as the window sent it.
+struct Request<'a> {
+    text: &'a str,
+    /// The editor's own description of what is marked, or null.
+    selection: &'a Value,
+    /// A skill picked in the chat.
+    skill: Option<&'a str>,
+    /// The file is open in the window's editor.
+    live: bool,
 }
 
 fn id() -> String {
@@ -161,14 +196,17 @@ impl Engine {
         fs::create_dir_all(base)?;
         let base = base.canonicalize()?;
         let store = Store::open(&base.join("office.sqlite"))?;
-        let (templates, skill) = library::defaults()?;
+        let (templates, skills) = library::defaults()?;
         if store.list("template")?.is_empty() {
             for t in templates {
                 store.add("template", &t.id, json!(t))?;
             }
         }
-        if store.list("skill")?.is_empty() {
-            store.add("skill", &skill.id, json!(skill))?;
+        let known = store.list("skill")?;
+        for skill in skills {
+            if !known.iter().any(|k| k["id"] == skill.id) {
+                store.add("skill", &skill.id, json!(skill))?;
+            }
         }
         Ok(Self {
             store,
@@ -177,19 +215,13 @@ impl Engine {
             pending: None,
             window: None,
             planner: None,
-            #[cfg(feature = "local")]
-            active_model: None,
         })
     }
 
     #[cfg(feature = "local")]
-    fn ensure_loaded(&mut self, role: &str) -> Result<()> {
-        if self.active_model.as_deref() != Some(role) {
-            self.active_model = None;
-            let dir = cl_models::directory(&self.base);
-            load_verified(&dir, role)?;
-            self.active_model = Some(role.into());
-        }
+    fn ensure_loaded(&self, role: &str) -> Result<()> {
+        let dir = cl_models::directory(&self.base);
+        cl_llm::local::load_model(role, locate(&dir, role), false)?;
         Ok(())
     }
 
@@ -265,6 +297,7 @@ impl Engine {
             skill: "uae-lease-clause".into(),
             cloud: false,
             model: String::new(),
+            provider: String::new(),
             source: String::new(),
             findings: vec![],
             messages: vec![],
@@ -349,11 +382,7 @@ impl Engine {
     }
 
     fn has_weight(&self, role: &str) -> bool {
-        cl_models::inventory(&cl_models::directory(&self.base))
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|m| m["role"] == role && m["state"] == "Downloaded")
+        cl_models::installed(&cl_models::directory(&self.base), role).is_some()
     }
 
     fn open_headless(&self, job: &Job) -> Result<Headless> {
@@ -361,115 +390,361 @@ impl Engine {
         Headless::open(format.editor, &self.bin, &self.root(job)?, &self.path(job)?)
     }
 
-    fn plan(&mut self, job: &Job, request: &str) -> Result<Outcome> {
-        let lower = request.to_lowercase();
-        if lower.starts_with("translate") && !lower.contains("english") || lower.starts_with("ترجم")
-        {
-            return Ok(Outcome::Translate);
-        }
+    /// Read the parts of the file, from the open editor when there is one.
+    fn outline(&mut self, job: &Job, live: bool) -> Result<(Vec<Item>, Vec<String>)> {
         let ext = OfficeFormat::for_job(job)?.ext;
-        let mut session = self.open_headless(job)?;
-        let items = actions::outline(&mut session, ext)?;
-        let sheets = actions::sheet_names(&mut session, ext)?;
-        drop(session);
-        let document = Document {
-            ext,
-            items: &items,
-            sheets: &sheets,
+        let mut session;
+        let surface: &mut dyn Surface = match &mut self.window {
+            Some(window) if live => window.as_mut(),
+            _ => {
+                session = self.open_headless(job)?;
+                &mut session
+            }
         };
-        if !self.model_ready(job) {
-            return agent::phrases(&document, &job.body, request);
+        let items = actions::outline(surface, ext)?;
+        let sheets = actions::sheet_names(surface, ext)?;
+        Ok((items, sheets))
+    }
+
+    fn plan(&mut self, job: &Job, request: &str, document: &Document<'_>) -> Result<Outcome> {
+        if let Some(outcome) = agent::quick(document, request)? {
+            return Ok(outcome);
         }
+        if !self.model_ready(job) {
+            return agent::phrases(document, &job.body, request);
+        }
+        // The likeliest plan first. Only a retry may try something else, or it
+        // would repeat its mistake.
+        let mut temperature = 0.0;
+        agent::plan(document, job, request, &mut |messages, schema| {
+            let answer = self.ask(job, "doer", messages, schema, temperature, 2000);
+            temperature = 0.4;
+            answer
+        })
+    }
+
+    /// One question to whichever model this job uses.
+    fn ask(
+        &mut self,
+        job: &Job,
+        role: &str,
+        messages: &Value,
+        schema: &Value,
+        temperature: f32,
+        limit: u32,
+    ) -> Result<String> {
         if let Some(planner) = &mut self.planner {
-            return agent::plan(&document, job, request, planner);
+            return planner(messages, schema);
         }
         #[cfg(feature = "local")]
         if !job.cloud {
-            self.ensure_loaded("doer")?;
+            self.ensure_loaded(role)?;
         }
-        let cloud = job.cloud.then_some(job.model.as_str());
-        agent::plan(&document, job, request, &mut |messages, schema| {
-            cl_llm::complete(&cl_llm::Ask {
-                role: "doer",
-                cloud,
-                messages: messages.clone(),
-                schema: schema.clone(),
-                temperature: 0.2,
-                limit: 2000,
-            })
+        cl_llm::complete(&cl_llm::Ask {
+            role,
+            cloud: job
+                .cloud
+                .then_some((job.provider.as_str(), job.model.as_str())),
+            messages: messages.clone(),
+            schema: schema.clone(),
+            temperature,
+            limit,
         })
+    }
+
+    /// Load the model and let it read the open file before the first request.
+    fn warm(&mut self, job: &Job, live: bool) -> Result<()> {
+        #[cfg(feature = "local")]
+        if !job.cloud && self.planner.is_none() && self.has_weight("doer") {
+            let ext = OfficeFormat::for_job(job)?.ext;
+            let (items, sheets) = self.outline(job, live)?;
+            let document = Document {
+                ext,
+                items: &items,
+                sheets: &sheets,
+                selected: None,
+            };
+            let (messages, schema) = agent::ahead(&document, job)?;
+            let dir = cl_models::directory(&self.base);
+            cl_llm::local::warm("doer", locate(&dir, "doer"), messages, schema)?;
+        }
+        #[cfg(not(feature = "local"))]
+        let _ = (job, live);
+        Ok(())
     }
 
     /// Answer one chat message. Every request ends in something the person can
     /// read later: a plan, an answer or the reason it failed.
-    fn chat(&mut self, mut job: Job, request: &str) -> Result<Value> {
+    fn chat(&mut self, mut job: Job, request: &Request<'_>) -> Result<Value> {
         self.pending = None;
         cl_llm::begin();
-        let outcome = self.plan(&job, request).and_then(|outcome| {
-            Ok(match outcome {
-                Outcome::Translate => {
-                    let text = self.plan_translation(&job)?;
-                    Err((Edit::Translate, text))
-                }
-                Outcome::Edit(list, rehearsal, note) => {
-                    let ext = OfficeFormat::for_job(&job)?.ext;
-                    let mut session = self.open_headless(&job)?;
-                    let edit = Edit::Actions {
-                        actions: list,
-                        items: actions::outline(&mut session, ext)?,
-                        sheets: actions::sheet_names(&mut session, ext)?,
-                        expected: rehearsal.items,
-                        deletes: rehearsal.deletes,
-                    };
-                    Err((edit, format!("{}{note}", rehearsal.description)))
-                }
-                Outcome::Say(text) => Ok(text),
-            })
-        });
-        let (role, text) = match outcome {
-            Ok(Err((edit, description))) => {
+        let title = match request.skill {
+            Some(id) => self.library_item("skill", id)?["title"]
+                .as_str()
+                .map(|t| format!("/{t}\n{}", request.text).trim().to_string()),
+            None => None,
+        };
+        let said = title.unwrap_or_else(|| request.text.into());
+        let (role, text) = match self.respond(&job, request) {
+            Ok(Reply::Plan(edit, description, small)) => {
                 self.pending = Some(Pending {
                     job: job.id.clone(),
                     revision: job.revision.clone(),
-                    request: request.into(),
+                    request: said,
                     description: description.clone(),
                     edit,
                 });
-                return Ok(json!({"plan":description}));
+                return Ok(json!({"plan":description,"small":small}));
             }
-            Ok(Ok(text)) => ("assistant", text),
+            Ok(Reply::Say(text)) => ("assistant", text),
             Err(e) => ("notice", e.to_string()),
         };
-        job.messages.push(message("user", request));
+        job.messages.push(message("user", &said));
         job.messages.push(message(role, &text));
         self.store.save(&job, "", "chat")?;
         Ok(json!({"job":job}))
     }
 
-    fn plan_translation(&self, job: &Job) -> Result<String> {
-        if OfficeFormat::for_job(job)?.ext != "docx" {
-            return Err("Translation works on Word documents in this build.".into());
+    fn respond(&mut self, job: &Job, request: &Request<'_>) -> Result<Reply> {
+        let lower = request.text.to_lowercase();
+        let translate = request.skill.is_none()
+            && (lower.starts_with("translate") && !lower.contains("english")
+                || lower.starts_with("ترجم"));
+        let ext = OfficeFormat::for_job(job)?.ext;
+        let (items, sheets) = self.outline(job, request.live)?;
+        let selected = if request.selection.is_null() {
+            None
+        } else {
+            Some(actions::selected(ext, &items, &sheets, request.selection)?)
+        };
+        if let Some(id) = request.skill.or(translate.then_some(job.skill.as_str())) {
+            let skill: Skill = serde_json::from_value(self.library_item("skill", id)?)?;
+            let wish = if translate { "" } else { request.text };
+            return self.use_skill(job, skill, &items, selected.as_ref(), wish);
         }
-        if !job.source.is_empty() {
-            return Err(
-                "This draft has already been translated. Undo to the English version first.".into(),
+        let document = Document {
+            ext,
+            items: &items,
+            sheets: &sheets,
+            selected: selected.as_ref(),
+        };
+        let outcome = self.plan(job, request.text, &document)?;
+        match outcome {
+            Outcome::Translate => {
+                let skill: Skill = serde_json::from_value(self.library_item("skill", &job.skill)?)?;
+                self.use_skill(job, skill, &items, selected.as_ref(), "")
+            }
+            Outcome::Edit(actions, rehearsal, note) => {
+                // Formatting the person's own selection is like pressing Bold:
+                // it needs no second click. The spec asks only for whole files.
+                let small = selected.as_ref().is_some_and(|s| !s.everything(&items))
+                    && actions.iter().all(|a| {
+                        matches!(
+                            a.action.as_str(),
+                            "format_text" | "format_paragraph" | "set_direction"
+                        )
+                    });
+                let edit = Edit::Actions {
+                    actions,
+                    items,
+                    sheets,
+                    expected: rehearsal.items,
+                    deletes: rehearsal.deletes,
+                };
+                let description = format!("{}{note}", rehearsal.description);
+                Ok(Reply::Plan(edit, description, small))
+            }
+            Outcome::Say(text) => Ok(Reply::Say(text)),
+        }
+    }
+
+    /// Prepare a skill. A check answers at once; the others change text, so
+    /// they wait for the person.
+    fn use_skill(
+        &mut self,
+        job: &Job,
+        skill: Skill,
+        items: &[Item],
+        selected: Option<&Selected>,
+        wish: &str,
+    ) -> Result<Reply> {
+        if skill.task == "check" {
+            return self
+                .check(job, &skill, items, selected, wish)
+                .map(Reply::Say);
+        }
+        let ext = OfficeFormat::for_job(job)?.ext;
+        let translate = skill.task == "translate";
+        if translate {
+            if ext != "docx" {
+                return Err("Translation works on Word documents in this build.".into());
+            }
+            if selected.is_some() {
+                return Err("Translation works on the whole document. Remove the selection and send it again.".into());
+            }
+            if !job.source.is_empty() {
+                return Err(
+                    "This draft has already been translated. Undo to the English version first."
+                        .into(),
+                );
+            }
+        }
+        let role = if translate { "reader" } else { "doer" };
+        if !job.cloud
+            && self.planner.is_none()
+            && !(cfg!(feature = "local") && self.has_weight(role))
+        {
+            let name = if translate { "Reader" } else { "Doer" };
+            return Err(format!("This skill needs the {name} model or your own API key. Set one up in Settings. No text has been sent.").into());
+        }
+        let wanted = |item: &Item| {
+            !item.fixed()
+                && item.text.chars().any(char::is_alphabetic)
+                && (translate
+                    || !matches!(
+                        item.kind.as_str(),
+                        "heading" | "title" | "formula" | "number"
+                    ) && item.text.split_whitespace().count() > 3)
+        };
+        let (parts, actions): (Vec<Item>, Vec<Action>) = match selected {
+            Some(selected) => {
+                let all = Action {
+                    action: "rewrite".into(),
+                    targets: vec!["selection".into()],
+                    ..Action::default()
+                };
+                let mut found = Vec::new();
+                for item in selected.items(items) {
+                    if !wanted(&item) {
+                        continue;
+                    }
+                    let one = Action {
+                        targets: vec![item.id.clone()],
+                        ..all.clone()
+                    };
+                    for action in selected.limit(items, &[], vec![one])? {
+                        found.push((item.clone(), action));
+                    }
+                }
+                found.into_iter().unzip()
+            }
+            None => items
+                .iter()
+                .filter(|i| wanted(i))
+                .map(|item| {
+                    let action = Action {
+                        action: "rewrite".into(),
+                        targets: vec![item.id.clone()],
+                        ..Action::default()
+                    };
+                    (item.clone(), action)
+                })
+                .unzip(),
+        };
+        if parts.is_empty() {
+            return Err("There is no text here for this skill to work on.".into());
+        }
+        let who = if job.cloud {
+            cl_llm::name(&job.provider)
+        } else if translate {
+            "the Reader on this computer (draft quality)"
+        } else {
+            "the Doer on this computer"
+        };
+        let count = match parts.len() {
+            1 => "1 part".to_string(),
+            n => format!("{n} parts"),
+        };
+        let text = if translate {
+            format!(
+                "Translate {count} to Arabic with {who}, right to left. Tables, pictures and page layout stay. Headers and footers are left as they are. The English version is kept."
+            )
+        } else {
+            format!(
+                "{}: go through {count} with {who}. {}A part is left alone if a number, date or reference would change.",
+                skill.title,
+                if ext == "docx" {
+                    "Changes are tracked. "
+                } else {
+                    ""
+                }
+            )
+        };
+        let edit = Edit::Skill {
+            skill: Box::new(skill),
+            parts,
+            actions,
+            wish: wish.into(),
+        };
+        Ok(Reply::Plan(edit, text, false))
+    }
+
+    /// Read the file and report. Code looks for unfinished parts; the model
+    /// reads for meaning. Nothing is changed.
+    fn check(
+        &mut self,
+        job: &Job,
+        skill: &Skill,
+        items: &[Item],
+        selected: Option<&Selected>,
+        wish: &str,
+    ) -> Result<String> {
+        let parts = selected.map_or_else(|| items.to_vec(), |s| s.items(items));
+        let mut found = Vec::new();
+        for item in &parts {
+            for text in cl_check::leftovers(&item.text)? {
+                found.push(format!("- {}: {text}", item.id));
+            }
+        }
+        if !job.findings.is_empty() {
+            found.push(format!(
+                "- Stamp Check has {} open findings. See Review.",
+                job.findings.len()
+            ));
+        }
+        let mut report = if found.is_empty() {
+            "Checked by the app: no unfinished parts, placeholders or formula errors.".to_string()
+        } else {
+            format!("Checked by the app, still to fix:\n{}", found.join("\n"))
+        };
+        if !self.model_ready(job) {
+            report.push_str("\n\nNo model is ready, so nobody read the text for meaning. Set one up in Settings.");
+            return Ok(report);
+        }
+        let room = if job.cloud { 160_000 } else { 28_000 };
+        let mut source = String::new();
+        let mut unread = 0;
+        for item in parts.iter().filter(|i| i.kind != "blank") {
+            if source.len() + item.text.len() < room {
+                source.push_str(&item.text);
+                source.push('\n');
+            } else {
+                unread += 1;
+            }
+        }
+        let (messages, schema) = cl_llm::skill_request(skill, &source, wish);
+        let answer = self.ask(
+            job,
+            "doer",
+            &messages,
+            &schema,
+            skill.temperature,
+            skill.max_output_tokens,
+        )?;
+        let _ = write!(
+            report,
+            "\n\n{}, read by the model:\n{}",
+            skill.title,
+            cl_llm::skill_answer(skill, &answer)?.trim()
+        );
+        if unread > 0 {
+            let _ = write!(
+                report,
+                "\n\nThis file is long. The last {unread} parts were not read. Select them and run the check again."
             );
         }
-        if !job.cloud && !(cfg!(feature = "local") && self.has_weight("reader")) {
-            return Err("Translation needs the Reader model or your own API key. Set one up in Settings. No text has been sent.".into());
-        }
-        Ok(format!(
-            "Translate {} paragraphs to Arabic with {}, right to left. Tables, pictures and page layout stay. Headers and footers are left as they are. The English version is kept.",
-            job.body
-                .lines()
-                .filter(|l| l.chars().any(char::is_alphabetic))
-                .count(),
-            if job.cloud {
-                cl_llm::PROVIDER
-            } else {
-                "the Reader on this computer (draft quality)"
-            }
-        ))
+        report.push_str("\n\nThis is help, not approval. A person decides whether it is ready.");
+        Ok(report)
     }
 
     fn apply(&mut self, mut job: Job, allow: bool, live: bool) -> Result<Value> {
@@ -497,13 +772,21 @@ impl Engine {
                     expected,
                     deletes: *deletes,
                     tracked: true,
+                    arabic: false,
                 };
                 self.edit(&job, &plan, live)?
             }
-            Edit::Translate => {
-                let (bytes, problems) = self.translate(&job, live)?;
-                job.source = job.body.clone();
-                job.status = "review".into();
+            Edit::Skill {
+                skill,
+                parts,
+                actions,
+                wish,
+            } => {
+                let (bytes, problems) = self.draft(&job, skill, parts, actions, wish, live)?;
+                if skill.task == "translate" {
+                    job.source = job.body.clone();
+                    job.status = "review".into();
+                }
                 note = problems;
                 bytes
             }
@@ -549,22 +832,23 @@ impl Engine {
         Ok(bytes)
     }
 
-    fn translate(&mut self, job: &Job, live: bool) -> Result<(Vec<u8>, String)> {
-        #[cfg(feature = "local")]
-        if !job.cloud {
-            self.ensure_loaded("reader")?;
-        }
-        let skill: Skill = serde_json::from_value(self.library_item("skill", &job.skill)?)?;
-        let mut session = self.open_headless(job)?;
-        let items = actions::outline(&mut session, "docx")?;
-        drop(session);
+    /// Run a skill over the chosen parts and put the results in the file.
+    fn draft(
+        &mut self,
+        job: &Job,
+        skill: &Skill,
+        parts: &[Item],
+        actions: &[Action],
+        wish: &str,
+        live: bool,
+    ) -> Result<(Vec<u8>, String)> {
+        let translate = skill.task == "translate";
+        let role = if translate { "reader" } else { "doer" };
+        let ext = OfficeFormat::for_job(job)?.ext;
+        let (items, sheets) = self.outline(job, live)?;
         let mut list = Vec::new();
         let mut problems = Vec::new();
-        let todo: Vec<&Item> = items
-            .iter()
-            .filter(|i| !i.fixed() && i.text.chars().any(char::is_alphabetic))
-            .collect();
-        for (done, item) in todo.iter().enumerate() {
+        for (done, (item, action)) in parts.iter().zip(actions).enumerate() {
             if !item.plain() {
                 problems.push(format!(
                     "{} holds a field, picture or tracked change",
@@ -573,50 +857,79 @@ impl Engine {
                 continue;
             }
             if live && let Some(window) = &mut self.window {
-                window.request("cowork.progress", json!({"done":done,"total":todo.len()}))?;
+                window.request("cowork.progress", json!({"done":done,"total":parts.len()}))?;
             }
-            let cloud = job.cloud.then_some(job.model.as_str());
             let text = item.text.trim();
-            let target = cl_llm::translate(cloud, &skill, text)
-                .or_else(|_| cl_llm::translate(cloud, &skill, text));
+            let (messages, schema) = cl_llm::skill_request(skill, text, wish);
+            let mut once = || {
+                let answer = self.ask(
+                    job,
+                    role,
+                    &messages,
+                    &schema,
+                    skill.temperature,
+                    skill.max_output_tokens,
+                )?;
+                cl_llm::skill_answer(skill, &answer)
+            };
+            let target = once().or_else(|_| once());
             if cl_llm::cancelled() {
                 return Err(cl_llm::STOPPED.into());
             }
             match target {
-                Ok(text) => list.push(Action {
-                    action: "rewrite".into(),
-                    targets: vec![item.id.clone()],
-                    text: Some(text),
-                    ..Action::default()
-                }),
+                Ok(new) if new.trim() == text => (),
+                Ok(new) => {
+                    // A translation shows its findings in Review. A rewrite has
+                    // no such step, so it may not touch a fact at all.
+                    if !translate && let Some(fact) = changed_fact(text, &new)? {
+                        problems.push(format!("{}: {fact} would have changed", item.id));
+                        continue;
+                    }
+                    list.push(Action {
+                        text: Some(new.trim().into()),
+                        ..action.clone()
+                    });
+                }
                 Err(e) => problems.push(format!("{}: {e}", item.id)),
             }
         }
         if list.is_empty() {
-            return Err(format!("Nothing was translated. {}", problems.join("; ")).into());
+            return Err(if problems.is_empty() {
+                "Nothing needed to change.".into()
+            } else {
+                format!("Nothing was changed. {}", problems.join("; ")).into()
+            });
         }
         let mut expected = items.clone();
         // The action limit protects against runaway plans, not long documents.
         for part in list.chunks(100) {
-            expected = actions::rehearse("docx", &expected, &[], part)?.items;
+            expected = actions::rehearse(ext, &expected, &sheets, part)?.items;
         }
         let bytes = self.edit(
             job,
             &Change {
                 actions: &list,
                 items: &items,
-                sheets: &[],
+                sheets: &sheets,
                 expected: &expected,
                 deletes: false,
-                tracked: false,
+                tracked: !translate,
+                arabic: translate,
             },
             live,
         )?;
-        let note = if problems.is_empty() {
-            String::new()
-        } else {
-            format!("\n\nStill in English: {}.", problems.join("; "))
-        };
+        let mut note = String::new();
+        if !translate {
+            let _ = write!(note, "\n\nChanged {} of {}.", list.len(), parts.len());
+        }
+        if !problems.is_empty() {
+            let label = if translate {
+                "Still in English"
+            } else {
+                "Left as it was"
+            };
+            let _ = write!(note, "\n\n{label}: {}.", problems.join("; "));
+        }
         Ok((bytes, note))
     }
 
@@ -670,7 +983,7 @@ impl Engine {
         match cmd {
             "job_list" => {
                 return Ok(
-                    json!({"jobs":self.store.list("job")?,"templates":self.store.list("template")?,"skills":self.store.list("skill")?,"provider":cl_llm::PROVIDER,"local":cfg!(feature="local"),"letterhead":self.base.join(files::LETTERHEAD).exists()}),
+                    json!({"jobs":self.store.list("job")?,"templates":self.store.list("template")?,"skills":self.store.list("skill")?,"providers":cl_llm::providers(),"local":cfg!(feature="local"),"letterhead":self.base.join(files::LETTERHEAD).exists()}),
                 );
             }
             "job_trash" => return Ok(json!(self.store.list("trash")?)),
@@ -707,11 +1020,12 @@ impl Engine {
                 return self.create(&data, Some(path.ok_or("Select an Office file")?));
             }
             "provider_save_key" => {
-                cl_llm::save_key(field(&data, "key")?)?;
-                return Ok(json!(cl_llm::hint()));
+                let id = field(&data, "provider")?;
+                cl_llm::save_key(id, field(&data, "key")?)?;
+                return Ok(json!(cl_llm::hint(id)));
             }
             "provider_delete_key" => {
-                cl_llm::delete_key()?;
+                cl_llm::delete_key(field(&data, "provider")?)?;
                 return Ok(Value::Null);
             }
             "model_verify" => {
@@ -719,14 +1033,15 @@ impl Engine {
                 #[cfg(feature = "local")]
                 if matches!(role, "reader" | "doer") {
                     cl_llm::begin();
-                    self.active_model = None;
-                    self.ensure_loaded(role)?;
+                    load_verified(&cl_models::directory(&self.base), role)?;
                     return Ok(json!("Ready"));
                 }
                 cl_models::weight(&cl_models::directory(&self.base), role)?;
                 return Ok(json!("Verified"));
             }
-            "model_status" => return Ok(json!({"hint":cl_llm::hint()})),
+            "model_status" => {
+                return Ok(json!({"hint":cl_llm::hint(field(&data, "provider")?)}));
+            }
             _ => (),
         }
         let mut job = self.store.job(field(&data, "id")?)?;
@@ -741,10 +1056,16 @@ impl Engine {
             "job_save" => self.save_file(job, path, data["allow"] == true),
             "job_settings" => {
                 let skill = field(&data, "skill")?;
-                self.library_item("skill", skill)?;
+                let chosen: Skill = serde_json::from_value(self.library_item("skill", skill)?)?;
+                if chosen.task != "translate" {
+                    return Err(
+                        "Choose a translation skill here. Pick the others in the chat.".into(),
+                    );
+                }
                 job.skill = skill.into();
                 job.cloud = data["cloud"] == true;
-                if job.cloud && (data["consent"] != true || cl_llm::hint().is_none()) {
+                job.provider = data["provider"].as_str().unwrap_or_default().into();
+                if job.cloud && (data["consent"] != true || !cl_llm::usable(&job.provider)) {
                     return Err("Save a key and confirm client permission first.".into());
                 }
                 job.model = if job.cloud {
@@ -777,7 +1098,26 @@ impl Engine {
                 };
                 Ok(json!(format!("data:image/png;base64,{png}")))
             }
-            "chat_send" => self.chat(job, field(&data, "text")?),
+            "chat_warm" => {
+                self.warm(&job, data["live"] == true)?;
+                Ok(Value::Null)
+            }
+            "chat_send" => {
+                let skill = data["skill"].as_str();
+                self.chat(
+                    job,
+                    &Request {
+                        // A skill needs no further words.
+                        text: match skill {
+                            Some(_) => data["text"].as_str().unwrap_or_default().trim(),
+                            None => field(&data, "text")?,
+                        },
+                        selection: &data["selection"],
+                        skill,
+                        live: data["live"] == true,
+                    },
+                )
+            }
             "chat_decide" => {
                 let request = self.pending.as_ref().map(|p| p.request.clone());
                 let done = self.apply(job.clone(), data["allow"] == true, data["live"] == true);
@@ -796,6 +1136,7 @@ impl Engine {
                 self.path(&old)?;
                 old.cloud = job.cloud;
                 old.model = job.model;
+                old.provider = job.provider;
                 old.skill = job.skill;
                 old.origin = job.origin;
                 old.origin_hash = job.origin_hash;
@@ -836,6 +1177,17 @@ struct Change<'a> {
     expected: &'a [Item],
     deletes: bool,
     tracked: bool,
+    /// Lay the document out right to left afterwards.
+    arabic: bool,
+}
+
+/// The first number, date or code a rewrite lost or made up.
+fn changed_fact(before: &str, after: &str) -> Result<Option<String>> {
+    Ok(cl_check::check_segment(before, after)?
+        .iter()
+        .find(|f| matches!(f["rule"].as_str(), Some("FACT_MISSING" | "FACT_EXTRA")))
+        .and_then(|f| f["expected"].as_str().or(f["found"].as_str()))
+        .map(String::from))
 }
 
 fn run(surface: &mut dyn Surface, ext: &str, change: &Change<'_>) -> Result<()> {
@@ -851,7 +1203,7 @@ fn run(surface: &mut dyn Surface, ext: &str, change: &Change<'_>) -> Result<()> 
         change.tracked,
         &cl_llm::cancelled,
     )?;
-    if !change.tracked && ext == "docx" {
+    if change.arabic {
         actions::arabic_layout(surface, change.items)?;
     }
     let actual = actions::outline(surface, ext)?;

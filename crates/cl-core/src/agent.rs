@@ -1,6 +1,6 @@
 //! Turns a request into checked actions. The model only proposes; everything
 //! it returns is validated and rehearsed here before a person sees it.
-use cl_craft::actions::{self, Action, Item, Rehearsal};
+use cl_craft::actions::{self, Action, Item, Rehearsal, Selected};
 use cl_types::{Job, Result};
 use regex::Regex;
 use serde::Deserialize;
@@ -31,15 +31,29 @@ pub struct Document<'a> {
     pub ext: &'a str,
     pub items: &'a [Item],
     pub sheets: &'a [String],
+    /// What the person marked, when the request is only about that.
+    pub selected: Option<&'a Selected>,
+}
+
+impl Document<'_> {
+    /// Check actions without touching the file, held to the selection.
+    fn check(&self, actions: Vec<Action>, note: String) -> Result<Outcome> {
+        let actions = match self.selected {
+            Some(selected) => selected.limit(self.items, self.sheets, actions)?,
+            None => actions,
+        };
+        let rehearsal = actions::rehearse(self.ext, self.items, self.sheets, &actions)?;
+        Ok(Outcome::Edit(actions, Box::new(rehearsal), note))
+    }
 }
 
 const RULES: &str = "You are the planning assistant in an app that edits office files for a legal translation office. You never edit directly: you return a plan and a person approves it.
 
 Reply with one JSON object and nothing else:
-{\"about\": \"...\", \"kind\": \"edit\", \"actions\": [...], \"message\": \"one short sentence\"}
+{\"about\": \"...\", \"kind\": \"edit\", \"actions\": [...]}
 about comes first: in one or two sentences, quote the exact words and values involved and compare them if needed. Never write an id there. Then fill in the rest to match.
 kind is one of:
-- edit: the request asks for a change. actions lists every change.
+- edit: the request asks for a change. actions lists every change. Leave out message.
 - answer: the request asks a question. Put the answer in message, based only on the outline. actions is [].
 - question: only when a needed fact is missing or these actions cannot do it. Ask or explain in message. actions is [].
 For placement, wording and layout, choose the sensible option yourself and return edit. The person reviews the plan before it runs.";
@@ -65,6 +79,7 @@ const COMMON: &str = "Rules:
 - targets also accepts \"all\" and \"headings\". Use them instead of listing every id.
 - color is one of the names black, white, grey, red, dark red, orange, yellow, green, dark green, blue, dark blue, purple.
 - quote copies words from the part you mean, the same words as in about. Then find the outline line that holds those words and give its id.
+- When selected is given, the user marked that text and the request is about it (\"it\", \"this\"). Use the target \"selection\" and change nothing outside it. rewrite with target selection replaces just the selected words.
 - Do only what the request asks. Do not fix, translate or restyle anything else.
 - find holds only the few words that change, such as \"AED 100\", copied exactly from the outline. ⏎ in the outline marks a line break: never copy it and never match across it.
 - When the request names a thing (\"the rent\", \"the reference\"), look up its exact current value in the outline and replace that value.
@@ -77,7 +92,7 @@ fn actions_help(ext: &str) -> &'static str {
             "Actions for this Word document:
 - {\"action\":\"replace_text\",\"find\":\"old\",\"replace\":\"new\"} changes every match, headers and footers included. Add \"targets\":[ids] to limit it.
 - {\"action\":\"rewrite\",\"quote\":\"words from that part\",\"targets\":[one id],\"text\":\"the whole new paragraph\"}
-- {\"action\":\"insert_after\",\"quote\":\"words from that part\",\"targets\":[one id],\"text\":\"new paragraph\"} adds a paragraph; separate several with \\n.
+- {\"action\":\"insert_after\",\"quote\":\"words from that part\",\"targets\":[one id],\"text\":\"new paragraph\"} adds a paragraph; separate several with \\n. Write complete sentences in the style of the document.
 - {\"action\":\"delete_part\",\"quote\":\"words from that part\",\"targets\":[one id]}
 - {\"action\":\"format_text\",\"targets\":[...],\"bold\":true,\"italic\":true,\"underline\":true,\"size\":14,\"font\":\"Arial\",\"color\":\"name\"} with only the settings asked for.
 - {\"action\":\"format_paragraph\",\"targets\":[...],\"align\":\"left|center|right|justify\",\"style\":\"normal|heading1|heading2|heading3\"}
@@ -112,7 +127,7 @@ To total or calculate, write a formula. Do not do the arithmetic yourself."
 /// Limits the local model to well-formed plans. Each action has its own shape,
 /// in the order a person would say it, because the model must write fields in
 /// this order and cannot go back to one it has passed.
-pub fn schema(ext: &str) -> Value {
+pub fn schema(ext: &str, cloud: bool) -> Value {
     let mut kinds = vec!["edit", "answer", "question"];
     if ext == "docx" {
         kinds.push("translate");
@@ -187,14 +202,34 @@ pub fn schema(ext: &str) -> Value {
         };
         shapes.push(shape("insert_after", insert, &[]));
     }
-    json!({"type":"object","additionalProperties":false,
-    "required":["about","kind","actions","message"],
-    "properties":{
-        "about":{"type":"string","maxLength":400},
-        "kind":{"type":"string","enum":kinds},
-        "actions":{"type":"array","maxItems":30,"items":{"anyOf":shapes}},
-        "message":{"type":"string","maxLength":900}
-    }})
+    let about = json!({"type":"string","maxLength":400});
+    let message = json!({"type":"string","maxLength":900});
+    let actions = json!({"type":"array","maxItems":30,"items":{"anyOf":shapes}});
+    if cloud {
+        // Other services want one plain object at the top.
+        return json!({"type":"object","additionalProperties":false,
+            "required":["about","kind","actions","message"],
+            "properties":{"about":about,"kind":{"type":"string","enum":kinds},
+                "actions":actions,"message":message}});
+    }
+    // The local model writes only what each kind needs: every word costs time.
+    let one = |kinds: &[&str], key: &str, value: Value| {
+        let mut shape = json!({"type":"object","additionalProperties":false,
+            "required":["about","kind",key],
+            "properties":{"about":about,"kind":{"type":"string","enum":kinds}}});
+        shape["properties"][key] = value;
+        shape
+    };
+    let mut any = vec![
+        one(&["edit"], "actions", actions),
+        one(&["answer", "question"], "message", message),
+    ];
+    if ext == "docx" {
+        any.push(json!({"type":"object","additionalProperties":false,
+            "required":["about","kind"],
+            "properties":{"about":about,"kind":{"type":"string","enum":["translate"]}}}));
+    }
+    json!({"anyOf":any})
 }
 
 /// The parts of the file the model gets to read.
@@ -313,6 +348,7 @@ fn settle(document: &Document<'_>, action: &mut Action) -> Result<()> {
         return Ok(());
     };
     if quote.is_empty()
+        || target == "selection"
         || document
             .items
             .iter()
@@ -366,6 +402,26 @@ fn parse(document: &Document<'_>, reading: &Reading, text: &str) -> Result<Outco
     }
     match reply.kind.as_str() {
         "edit" => {
+            // A small model sometimes repeats itself. Once is enough.
+            let mut done: Vec<(String, String)> = Vec::new();
+            for action in &mut reply.actions {
+                let mut same = action.clone();
+                same.targets.clear();
+                let same = json!(same).to_string();
+                action
+                    .targets
+                    .retain(|t| !done.contains(&(same.clone(), t.clone())));
+                done.extend(action.targets.iter().map(|t| (same.clone(), t.clone())));
+            }
+            let mut seen = Vec::new();
+            reply.actions.retain(|action| {
+                let written = json!(action).to_string();
+                let new = !seen.contains(action)
+                    && !(action.targets.is_empty()
+                        && done.iter().any(|(same, _)| *same == written));
+                seen.push(action.clone());
+                new
+            });
             for action in &reply.actions {
                 for target in &action.targets {
                     let known = document.items.iter().any(|i| i.id == *target);
@@ -384,12 +440,6 @@ fn parse(document: &Document<'_>, reading: &Reading, text: &str) -> Result<Outco
                     }
                 }
             }
-            let rehearsal = actions::rehearse(
-                document.ext,
-                document.items,
-                document.sheets,
-                &reply.actions,
-            )?;
             let mut note = String::new();
             if reading.skipped > 0 {
                 note = format!(
@@ -398,7 +448,7 @@ fn parse(document: &Document<'_>, reading: &Reading, text: &str) -> Result<Outco
                     reading.skipped
                 );
             }
-            Ok(Outcome::Edit(reply.actions, Box::new(rehearsal), note))
+            document.check(reply.actions, note)
         }
         "translate" if document.ext == "docx" => Ok(Outcome::Translate),
         "answer" | "question" if !reply.message.trim().is_empty() => {
@@ -408,17 +458,12 @@ fn parse(document: &Document<'_>, reading: &Reading, text: &str) -> Result<Outco
     }
 }
 
-/// Ask the model, and give it one chance to repair an unusable plan.
-pub fn plan(
-    document: &Document<'_>,
-    job: &Job,
-    request: &str,
-    ask: &mut dyn FnMut(&Value, &Value) -> Result<String>,
-) -> Result<Outcome> {
+/// What the model reads. The parts that stay the same between requests come
+/// first, so a model that keeps them in memory only reads the end again.
+fn messages(document: &Document<'_>, job: &Job, request: &str) -> Result<(Vec<Value>, Reading)> {
     let budget = if job.cloud { 160_000 } else { 28_000 };
-    let reading = read(document, request, budget);
+    let mut reading = read(document, request, budget);
     let system = format!("{RULES}\n\n{}\n\n{COMMON}", actions_help(document.ext));
-    let mut messages = vec![json!({"role":"system","content":system})];
     // Recent conversation, so "make it 16 instead" works. App notices stay out.
     let recent: Vec<_> = job
         .messages
@@ -432,13 +477,47 @@ pub fn plan(
         .rev()
         .map(|m| json!({"from":m.role,"text":m.text.chars().take(500).collect::<String>()}))
         .collect();
-    messages.push(json!({"role":"user","content":json!({
-        "earlier_conversation":history,
-        "file":job.document,
-        "outline":reading.text,
-        "request":request
-    }).to_string()}));
-    let schema = schema(document.ext);
+    let mut content = json!({"file":job.document,"outline":reading.text,
+        "earlier_conversation":history});
+    if let Some(selected) = document.selected {
+        let mut length = 0;
+        let mut parts = Vec::new();
+        for item in selected.items(document.items) {
+            length += item.text.len();
+            parts.push(json!({"id":item.id,"text":item.text}));
+            reading.whole.insert(item.id);
+        }
+        if length > budget / 2 {
+            return Err("That is a lot of selected text. Select a smaller part, or remove the selection to ask about the whole file.".into());
+        }
+        content["selected"] = json!(parts);
+    }
+    content["request"] = json!(request);
+    Ok((
+        vec![
+            json!({"role":"system","content":system}),
+            json!({"role":"user","content":content.to_string()}),
+        ],
+        reading,
+    ))
+}
+
+/// The messages a request about this file will start with.
+#[cfg(feature = "local")]
+pub fn ahead(document: &Document<'_>, job: &Job) -> Result<(Value, Value)> {
+    let (messages, _) = messages(document, job, "")?;
+    Ok((Value::Array(messages), schema(document.ext, job.cloud)))
+}
+
+/// Ask the model, and give it one chance to repair an unusable plan.
+pub fn plan(
+    document: &Document<'_>,
+    job: &Job,
+    request: &str,
+    ask: &mut dyn FnMut(&Value, &Value) -> Result<String>,
+) -> Result<Outcome> {
+    let (mut messages, reading) = messages(document, job, request)?;
+    let schema = schema(document.ext, job.cloud);
     let first = ask(&Value::Array(messages.clone()), &schema)?;
     let problem = match parse(document, &reading, &first) {
         Ok(outcome) => return Ok(outcome),
@@ -452,9 +531,122 @@ pub fn plan(
         .map_err(|e| format!("The assistant could not make a usable plan. {e}.").into())
 }
 
+/// Plain formatting requests, understood without a model. Every word must fit;
+/// anything else is left for the model, so "don't make it bold" is never
+/// taken for "make it bold".
+pub fn quick(document: &Document<'_>, request: &str) -> Result<Option<Outcome>> {
+    let text = request.to_lowercase().replace(['.', '!', '"'], " ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let polite =
+        Regex::new(r"^(?:please |can you |could you |now |and |also )+|(?: please| now)+$")?;
+    let text = polite.replace_all(&text, "");
+    let it = r"(?:it|this|that|them|these|the selection|(?:the |this |my )?(?:selected|highlighted) (?:text|part|words|cells?)|(?:the|this) (?:text|words?|cells?|paragraph|sentence))";
+    let everywhere =
+        r"(?:all (?:of )?)?(?:the )?(?:headings|titles|slide titles)|(?:the )?header row";
+    let patterns = [
+        format!(
+            r"^(?:make|set|turn|change|format|put) (?P<what>{it}|{everywhere}) (?:to |in |into |as )?(?P<how>.+)$"
+        ),
+        format!(
+            r"^(?P<how>bold|italici[sz]e|underline|cent(?:er|re)) (?P<what>{it}|{everywhere})$"
+        ),
+        format!(
+            r"^(?:make|set|change) (?:the )?(?P<how>(?:font|text) size (?:to )?.+?)(?: (?:of|for|in|on) (?P<what>{it}|{everywhere}))?$"
+        ),
+        r"^(?P<up>increase|decrease|reduce) (?:the )?(?:font|text)(?: size)?$".to_string(),
+        r"^(?:make )?(?P<how>.+)$".to_string(),
+    ];
+    let mut found = None;
+    for pattern in patterns {
+        if let Some(m) = Regex::new(&pattern)?.captures(&text) {
+            found = Some((
+                m.name("what").map(|w| w.as_str().to_string()),
+                m.name("how").map(|h| h.as_str().to_string()),
+                m.name("up").map(|u| u.as_str() == "increase"),
+            ));
+            break;
+        }
+    }
+    let Some((what, how, up)) = found else {
+        return Ok(None);
+    };
+    let marked = Regex::new(&format!("^{it}$"))?;
+    let target = match &what {
+        Some(what) if !marked.is_match(what) => "headings",
+        _ if document.selected.is_some() => "selection",
+        _ => return Ok(None),
+    };
+    let mut font = Action {
+        action: "format_text".into(),
+        targets: vec![target.into()],
+        ..Action::default()
+    };
+    let blank = json!(font);
+    let mut align = None;
+    if let Some(up) = up {
+        font.resize = Some(if up { "larger" } else { "smaller" }.into());
+    }
+    let size = Regex::new(
+        r"^(?:(?:(?:font|text) )?size (?:to )?([0-9]{1,2})(?: ?(?:pt|points?))?|([0-9]{1,2}) ?(?:pt|points?)(?: size)?)$",
+    )?;
+    let larger = Regex::new(
+        r"^(?:(?:font|text) size )?(?:(?:a )?(?:bit|little) )?(?:bigger|larger|higher)(?: (?:font|text)(?: size)?)?$",
+    )?;
+    let smaller = Regex::new(
+        r"^(?:(?:font|text) size )?(?:(?:a )?(?:bit|little) )?(?:smaller|lower)(?: (?:font|text)(?: size)?)?$",
+    )?;
+    for word in how
+        .iter()
+        .flat_map(|h| h.split(','))
+        .flat_map(|h| h.split(" and "))
+    {
+        let word = word
+            .trim()
+            .trim_start_matches("and ")
+            .trim_start_matches("in ");
+        let color = word.trim_end_matches(" color").trim_end_matches(" colour");
+        match word {
+            "" => (),
+            "bold" => font.bold = Some(true),
+            "not bold" | "unbold" => font.bold = Some(false),
+            "italic" | "italics" | "italicise" | "italicize" => font.italic = Some(true),
+            "underline" | "underlined" => font.underline = Some(true),
+            "center" | "centre" | "centered" | "centred" => align = Some("center"),
+            "left aligned" | "align left" => align = Some("left"),
+            "right aligned" | "align right" => align = Some("right"),
+            _ if larger.is_match(word) => font.resize = Some("larger".into()),
+            _ if smaller.is_match(word) => font.resize = Some("smaller".into()),
+            _ => {
+                if let Some(m) = size.captures(word) {
+                    font.size = m.get(1).or(m.get(2)).and_then(|n| n.as_str().parse().ok());
+                } else if let Some((_, hex)) = COLORS.iter().find(|(name, _)| *name == color) {
+                    font.color = Some((*hex).into());
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let mut list = Vec::new();
+    if json!(font) != blank {
+        list.push(font);
+    }
+    if let Some(align) = align {
+        list.push(Action {
+            action: "format_paragraph".into(),
+            targets: vec![target.into()],
+            align: Some(align.into()),
+            ..Action::default()
+        });
+    }
+    if list.is_empty() {
+        return Ok(None);
+    }
+    document.check(list, String::new()).map(Some)
+}
+
 /// Fixed commands for a computer with no model installed.
 pub fn phrases(document: &Document<'_>, body: &str, request: &str) -> Result<Outcome> {
-    let lower = request.to_lowercase();
     let action = if let Some(m) =
         Regex::new(r"(?i)^(?:replace|change)\s+(.+?)\s+(?:with|to)\s+(.+?)(?:\s+everywhere)?$")?
             .captures(request)
@@ -478,16 +670,6 @@ pub fn phrases(document: &Document<'_>, body: &str, request: &str) -> Result<Out
             replace: Some(to),
             ..Action::default()
         }
-    } else if lower.contains("heading") && lower.contains("bold") {
-        Action {
-            action: "format_text".into(),
-            targets: vec!["headings".into()],
-            bold: Some(true),
-            size: Regex::new(r"\b([0-9]{1,3})\s*(?:pt|point)")?
-                .captures(&lower)
-                .and_then(|m| m[1].parse().ok()),
-            ..Action::default()
-        }
     } else if let Some(m) = Regex::new(r"(?i)^rewrite paragraph (\d+) as (.+)$")?.captures(request)
     {
         Action {
@@ -499,7 +681,5 @@ pub fn phrases(document: &Document<'_>, body: &str, request: &str) -> Result<Out
     } else {
         return Err("No AI model is ready, so only fixed commands work. Download the Doer in Settings, or add your own API key. Until then try “Replace AED 5,000 with AED 6,000” or “Make all headings bold and 14 point”.".into());
     };
-    let list = vec![action];
-    let rehearsal = actions::rehearse(document.ext, document.items, document.sheets, &list)?;
-    Ok(Outcome::Edit(list, Box::new(rehearsal), String::new()))
+    document.check(vec![action], String::new())
 }

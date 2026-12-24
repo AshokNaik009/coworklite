@@ -2,7 +2,12 @@ import AVFoundation
 import Foundation
 import Speech
 
-// A single short utterance. Never write audio to disk or fall back to a server.
+// One recording. Never write audio to disk or fall back to a server.
+// "record" sends the sound itself to standard output, for Whisper to read.
+if CommandLine.arguments.contains("record") {
+    record()
+    dispatchMain()
+}
 let locale = CommandLine.arguments.last == "ar-AE" ? "ar-AE" : "en-US"
 guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)),
       recognizer.supportsOnDeviceRecognition else { exit(2) }
@@ -58,3 +63,60 @@ SFSpeechRecognizer.requestAuthorization { status in
     }
 }
 dispatchMain()
+
+/// 16 kHz mono WAV, the only format whisper.cpp needs.
+func record() {
+    let engine = AVAudioEngine()
+    var samples = Data()
+    let lock = NSLock()
+    func finish() {
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+        lock.lock()
+        let sound = samples
+        lock.unlock()
+        guard sound.count > 16000 else { exit(5) }
+        func bytes<T: FixedWidthInteger>(_ value: T) -> Data {
+            withUnsafeBytes(of: value.littleEndian) { Data($0) }
+        }
+        var file = Data("RIFF".utf8) + bytes(UInt32(36 + sound.count)) + Data("WAVEfmt ".utf8)
+        file += bytes(UInt32(16)) + bytes(UInt16(1)) + bytes(UInt16(1))
+        file += bytes(UInt32(16000)) + bytes(UInt32(32000)) + bytes(UInt16(2)) + bytes(UInt16(16))
+        file += Data("data".utf8) + bytes(UInt32(sound.count)) + sound
+        FileHandle.standardOutput.write(file)
+        exit(0)
+    }
+    DispatchQueue.global().async {
+        let line = readLine()
+        DispatchQueue.main.async {
+            if line == "finish" { finish() } else { exit(6) }
+        }
+    }
+    AVCaptureDevice.requestAccess(for: .audio) { allowed in
+        guard allowed else { exit(3) }
+        DispatchQueue.main.async {
+            let input = engine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0,
+                  let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000,
+                                             channels: 1, interleaved: true),
+                  let converter = AVAudioConverter(from: format, to: target) else { exit(4) }
+            input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, _ in
+                let room = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / format.sampleRate) + 64
+                guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: room) else { return }
+                var used = false
+                converter.convert(to: out, error: nil) { _, status in
+                    status.pointee = used ? .noDataNow : .haveData
+                    used = true
+                    return buffer
+                }
+                guard let sound = out.int16ChannelData else { return }
+                lock.lock()
+                samples.append(UnsafeBufferPointer(start: sound[0], count: Int(out.frameLength)))
+                lock.unlock()
+            }
+            do { try engine.start() } catch { exit(4) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 300) { finish() }
+        }
+    }
+}
