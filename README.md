@@ -11,6 +11,8 @@ shows its plan before larger changes, and every edit can be undone.
 > **Developer preview.** Use made-up documents only. There is no signed
 > installer yet, and the local models can be wrong.
 
+**[Watch the walkthrough](docs/demo/cowork-lite-walkthrough.mp4)** (1 min 49 s): first launch, Word, Excel, PowerPoint, translation and the models. Found so far: [known issues](docs/known-issues.md).
+
 ## What it does
 
 - **Edit first.** Files open straight in a full editor. The Assistant stays out of the way until you call it.
