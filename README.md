@@ -34,9 +34,13 @@ unfinished parts, formula errors) with a read by the model.
 
 ### Translation mode: two documents, side by side
 
-Open the original on the left and its translation on the right. They scroll
-together, and you can correct the translation as you read. The Assistant can
-also draft an English to Arabic translation of a Word file.
+Open a Word file and choose **Translation mode**. Your file is on the left; add
+its translation on the right. They scroll together, and you can correct the
+translation as you read.
+
+To translate a phrase or paragraph, select it and choose **Translate** in the
+Assistant. You see the translation before it goes in. The Assistant can also
+draft an English to Arabic translation of a whole Word file.
 
 ![An English lease beside its Arabic translation](docs/demo/translation-mode.png)
 

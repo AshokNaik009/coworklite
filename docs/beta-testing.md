@@ -12,7 +12,8 @@ made-up documents only. Set the app up with the [README](../README.md) first.
 | **Undo last edit** | The previous version comes back. |
 | [Type `/` and choose Check before sending](demo/skills.png) | Are the reported problems real? Note any that are not. |
 | Rewrite with a skill | Names, numbers and dates stay the same. |
-| [Translation mode](demo/translation-mode.png) | Both files open, scroll together, and the translation can be corrected and saved. |
+| Select a paragraph and choose **Translate** | The translation appears first, and only that paragraph changes after **Run**. |
+| Open a Word file and choose [Translation mode](demo/translation-mode.png) | Your file is on the left. Add the translation; both scroll together and it can be corrected and saved. |
 | Dictate in English and Arabic | The text waits for you and is not sent by itself. |
 | **Save**, then look beside your file | Your file is updated and a backup is there. |
 | Delete a job, then restore it from **Jobs → Trash** | Its history is still there. |
