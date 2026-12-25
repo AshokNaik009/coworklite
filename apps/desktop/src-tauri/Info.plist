@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Save your document and its backup in Downloads.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Save your document and its backup in Documents.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Save your document and its backup on the Desktop.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Record your spoken chat request only while dictating.</string>
   <key>NSSpeechRecognitionUsageDescription</key>

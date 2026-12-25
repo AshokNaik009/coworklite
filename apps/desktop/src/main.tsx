@@ -51,6 +51,7 @@ import { Compare } from "./Compare";
 import { Editor, type EditorHandle } from "./Editor";
 import { editorFor, extensionOf, type Selection } from "./office";
 import { Guide } from "./Guide";
+import { Setup } from "./Setup";
 import { usePreferences } from "./preferences";
 import { fieldNames, fillPreview, skillFiles } from "./fields";
 
@@ -205,6 +206,7 @@ function App() {
     local: false,
     letterhead: false,
   });
+  const [loadedJobs, setLoadedJobs] = useState(false);
   const [panel, setPanel] = useState<Panel>("templates");
   const [blank, setBlank] = useState("");
   const [trash, setTrash] = useState<Job[]>();
@@ -272,12 +274,24 @@ function App() {
       : s.task === "check"
         ? t("Check", "فحص")
         : t("Translate", "ترجمة");
+  // New people start with setup. Anyone with jobs has been here before.
+  const [welcomed, setWelcomed] = useState(
+    () => localStorage.getItem("welcomed") === "yes",
+  );
+  const setup = loadedJobs && !welcomed && !ws.jobs.length;
+  const welcome = () => {
+    localStorage.setItem("welcomed", "yes");
+    setWelcomed(true);
+  };
   const unsaved = !!current && (dirty || current.saved !== current.revision);
-  const preferences = usePreferences(modal === "settings", ws.local);
+  const preferences = usePreferences(modal === "settings" || setup, ws.local);
   const visible = (text: string) =>
     text.toLowerCase().includes(search.toLowerCase());
   const thinking = busy && !!asked;
-  const reload = async () => setWs(await call<Workspace>("job_list"));
+  const reload = async () => {
+    setWs(await call<Workspace>("job_list"));
+    setLoadedJobs(true);
+  };
   const perform = async (fn: () => Promise<void>) => {
     setError("");
     setBusy(true);
@@ -654,7 +668,22 @@ function App() {
   );
   return (
     <div className={"app " + (collapsed ? "collapsed" : "")}>
-      <aside inert={busy || listening || !!deleting}>
+      {setup && !modal && (
+        <Setup
+          arabic={arabic}
+          mark={<Mark />}
+          models={preferences.essentials}
+          onProviders={settings}
+          onOpen={() =>
+            perform(async () => {
+              await saved(await call<Job>("document_add"));
+              welcome();
+            })
+          }
+          onDone={welcome}
+        />
+      )}
+      <aside inert={busy || listening || !!deleting || setup}>
         <div className="brand">
           <Mark />
           Cowork <em>Lite</em>
@@ -714,7 +743,7 @@ function App() {
           </button>
         </div>
       </aside>
-      <main inert={!!deleting}>
+      <main inert={!!deleting || setup}>
         <header inert={listening}>
           <button
             aria-label="Toggle sidebar"

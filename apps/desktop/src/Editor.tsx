@@ -84,6 +84,7 @@ export function Editor({
   const [file, setFile] = useState<{ name: string; data: string }>();
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
   const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const app = file && editorFor(file.name);
   const api = () => {
     const page = frame.current?.contentWindow as
@@ -241,7 +242,7 @@ export function Editor({
       clearTimeout(slow);
       window.removeEventListener("message", listen);
     };
-  }, [file]);
+  }, [file, attempt]);
   // The editor is a page of our own, so its events can be heard from here.
   useEffect(() => {
     const page = frame.current?.contentWindow;
@@ -305,6 +306,17 @@ export function Editor({
                   ? "ما زال بإمكانك استخدام المساعد والتصدير."
                   : "The assistant and Export still work on this file."}
               </p>
+              {file && (
+                <button
+                  className="border"
+                  onClick={() => {
+                    setState("loading");
+                    setAttempt(attempt + 1);
+                  }}
+                >
+                  {arabic ? "حاول مرة أخرى" : "Try again"}
+                </button>
+              )}
             </>
           ) : arabic ? (
             "جار فتح المستند…"

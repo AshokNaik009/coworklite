@@ -107,6 +107,19 @@ async fn run(
             let names = cl_core::provider_models(id).map_err(|e| e.to_string())?;
             return Ok(names.into());
         }
+        if cmd == "folder_access" {
+            // macOS asks the person when a folder is first read. The list
+            // itself is dropped, and only these three folders can be named.
+            let paths = app.path();
+            let folder = match data["folder"].as_str() {
+                Some("Downloads") => paths.download_dir(),
+                Some("Documents") => paths.document_dir(),
+                Some("Desktop") => paths.desktop_dir(),
+                _ => return Err("Unknown folder".into()),
+            }
+            .map_err(|e| e.to_string())?;
+            return Ok(std::fs::read_dir(folder).is_ok().into());
+        }
         // Download and poll independently of the job and inference lock.
         if matches!(
             cmd,
@@ -248,5 +261,6 @@ commands!(
     model_download,
     model_install_file,
     model_verify,
-    model_status
+    model_status,
+    folder_access
 );

@@ -82,17 +82,7 @@ export function usePreferences(open: boolean, local: boolean) {
       </div>
     </div>
   );
-  const library = (
-    <section className="models">
-      <h3>Local models</h3>
-      <p>
-        {local
-          ? "The Doer plans edits and answers questions. The Reader translates. Both run on this computer."
-          : "Downloads available. This build has no inference engine."}{" "}
-        With Whisper downloaded, dictation uses it instead of macOS.{" "}
-        Scan reading and the 27B Doer are not connected yet.
-      </p>
-      {models.map(({ role, size, state, downloaded }) => {
+  const row = ({ role, size, state, downloaded }: Model) => {
         const installed = state === "Downloaded";
         const running = active === role;
         const status = running
@@ -150,7 +140,18 @@ export function usePreferences(open: boolean, local: boolean) {
             </div>
           </div>
         );
-      })}
+      };
+  const library = (
+    <section className="models">
+      <h3>Local models</h3>
+      <p>
+        {local
+          ? "The Doer plans edits and answers questions. The Reader translates. Both run on this computer."
+          : "Downloads available. This build has no inference engine."}{" "}
+        With Whisper downloaded, dictation uses it instead of macOS.{" "}
+        Scan reading and the 27B Doer are not connected yet.
+      </p>
+      {models.map(row)}
       {error && <p role="alert">{error}</p>}
       <p>
         Downloads use pinned Hugging Face files. SHA-256 is checked before
@@ -158,5 +159,14 @@ export function usePreferences(open: boolean, local: boolean) {
       </p>
     </section>
   );
-  return { appearance, library, dark, toggle: () => setDark(!dark) };
+  /** Only the models the app needs, for the first run. */
+  const essentials = (
+    <section className="models">
+      {models
+        .filter((m) => ["doer", "reader", "speech"].includes(m.role))
+        .map(row)}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+  return { appearance, library, essentials, dark, toggle: () => setDark(!dark) };
 }

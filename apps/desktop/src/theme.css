@@ -774,3 +774,120 @@ pre {
     animation: none;
   }
 }
+
+/* First run */
+.setup {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 24px;
+  background: var(--canvas);
+}
+.setup > section {
+  width: min(680px, 100%);
+  padding: 28px 34px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+}
+.setupSteps,
+.setupFacts,
+.setupFolders {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.setupSteps {
+  display: flex;
+  gap: 24px;
+  margin-bottom: 26px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.setupSteps li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.setupSteps [aria-current] {
+  color: var(--text);
+  font-weight: 600;
+}
+.setupSteps span {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+}
+.setupSteps [aria-current] span {
+  color: #161616;
+  background: var(--mint);
+  border-color: var(--mint);
+}
+.setupSteps svg {
+  width: 14px;
+}
+.setupBody {
+  min-height: 330px;
+}
+.setupBody h1 {
+  font-size: 30px;
+  margin: 0 0 8px;
+}
+.setupBody p {
+  margin: 0 0 18px;
+  color: var(--muted);
+}
+.setupBody p svg {
+  width: 16px;
+  vertical-align: middle;
+}
+.setupMark svg {
+  width: 56px;
+  height: 56px;
+  margin-bottom: 14px;
+}
+.setupFacts li,
+.setupFolders li {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.setupFacts svg,
+.setupFolders svg {
+  flex: none;
+  width: 20px;
+  color: var(--green);
+}
+.setupFolders strong {
+  flex: none;
+}
+.setupFolders li > :last-child {
+  margin-inline-start: auto;
+}
+.setupFolders small {
+  color: var(--alert);
+}
+.setupOk {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--green);
+}
+.setup .models {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.setup .actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 22px;
+}
