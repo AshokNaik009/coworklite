@@ -29,6 +29,9 @@ type Props = {
   onNotice: (text: string) => void;
   /** Continue with one document in the full editor. */
   onOpen: (id: string) => Promise<void>;
+  /** The document this was opened from. */
+  original?: Doc;
+  onBack: () => void;
 };
 const call = <T,>(cmd: string, data: object = {}) => invoke<T>(cmd, { data });
 
@@ -42,12 +45,59 @@ export function Compare({
   onChanged,
   onNotice,
   onOpen,
+  original,
+  onBack,
 }: Props) {
   const t = (en: string, ar: string) => (arabic ? ar : en);
-  const [docs, setDocs] = useState<[Doc?, Doc?]>([]);
+  const [docs, setDocs] = useState<[Doc?, Doc?]>([original]);
   const [linked, setLinked] = useState(true);
   const [dirty, setDirty] = useState(false);
   const panes = [useRef<EditorHandle>(null), useRef<EditorHandle>(null)] as const;
+  // The side the person moves leads, and the other goes to the same part of its
+  // document. Copying the wheel instead would drift: the lengths differ.
+  const lead = useRef({ side: 0, until: 0, running: false, linked });
+  lead.current.linked = linked;
+  const follow = async (side: number) => {
+    const now = lead.current;
+    now.until = Date.now() + 400;
+    now.side = side;
+    if (now.running || !now.linked) return;
+    now.running = true;
+    try {
+      let led = -1;
+      let start = 0;
+      let sent = 0;
+      let goal: number | undefined;
+      while (now.linked && Date.now() < now.until) {
+        const from = panes[now.side].current;
+        const to = panes[1 - now.side].current;
+        const [a, b] = await Promise.all([from?.where(), to?.where()]);
+        if (!a || !b || !to) return;
+        if (led !== now.side) {
+          led = now.side;
+          start = a.at;
+          sent = b.at;
+          goal = undefined;
+        }
+        if (goal !== undefined || Math.abs(a.at - start) > 1) {
+          const next = a.room ? (a.at / a.room) * b.room : 0;
+          if (next !== goal) now.until = Date.now() + 400;
+          goal = next;
+          if (Math.abs(goal - sent) >= 1) to.scrollBy(goal - sent);
+          sent = goal;
+        }
+        await new Promise((done) => setTimeout(done, 16));
+      }
+      // The editor glides to a stop, so check where it came to rest.
+      const to = panes[1 - led]?.current;
+      const rest = goal !== undefined && now.linked && (await to?.where());
+      if (rest && Math.abs(goal! - rest.at) > 2) to!.scrollBy(goal! - rest.at);
+    } catch {
+      // A document was closed while it was moving.
+    } finally {
+      now.running = false;
+    }
+  };
   const put = (side: number, doc?: Doc) =>
     setDocs(([a, b]) => (side === 0 ? [doc, b] : [a, doc]));
   /** Keep what was typed in the translation as a new version. */
@@ -70,6 +120,13 @@ export function Compare({
   const pick = (side: number, id?: string) =>
     perform(async () => {
       const doc = await call<Doc>(id ? "job_get" : "document_add", { id });
+      if (!/\.docx$/i.test(doc.document))
+        throw new Error(
+          t(
+            "Translation mode works with Word documents.",
+            "يعمل وضع الترجمة مع مستندات وورد.",
+          ),
+        );
       if (doc.id === docs[1 - side]?.id)
         throw new Error(
           t(
@@ -101,6 +158,9 @@ export function Compare({
       onNotice(t("Translation saved", "تم حفظ الترجمة"));
       await onChanged();
     });
+  const recent = jobs.filter(
+    (j) => /\.docx$/i.test(j.document) && !docs.some((d) => d?.id === j.id),
+  );
   const names = [
     [
       t("Original", "الأصل"),
@@ -122,8 +182,16 @@ export function Compare({
   return (
     <div className="compare">
       <div className="toolbar">
-        <Languages />
-        <strong>{t("Translation mode", "وضع الترجمة")}</strong>
+        <button
+          className="chosen"
+          aria-pressed
+          title={t("Back to the editor", "العودة إلى المحرر")}
+          disabled={busy}
+          onClick={onBack}
+        >
+          <Languages />
+          {t("Translation mode", "وضع الترجمة")}
+        </button>
         <span className="hint">
           {t(
             "Read both documents side by side.",
@@ -135,8 +203,8 @@ export function Compare({
           className={linked ? "chosen" : ""}
           aria-pressed={linked}
           title={t(
-            "Unlink, line the pages up, then link again to keep them level",
-            "افصل التمرير واضبط الصفحتين ثم اربطهما من جديد",
+            "Both documents stay at the same part",
+            "يبقى المستندان عند الموضع نفسه",
           )}
           onClick={() => setLinked(!linked)}
         >
@@ -202,7 +270,8 @@ export function Compare({
                   onDirty={(d) => side === 1 && setDirty(d)}
                   onReady={() => {}}
                   onSave={(data) => side === 1 && void store(data)}
-                  onScroll={(turn) => linked && panes[1 - side].current?.scroll(turn)}
+                  sideBySide
+                  onMove={() => void follow(side)}
                 />
               ) : (
                 <div className="paneEmpty">
@@ -213,10 +282,10 @@ export function Compare({
                     <FolderOpen />
                     {t("Choose a file", "اختر ملفاً")}
                   </button>
-                  {jobs.length > 0 && (
+                  {recent.length > 0 && (
                     <div className="paneRecent">
                       <small>{t("or a recent document", "أو مستنداً حديثاً")}</small>
-                      {jobs.slice(0, 4).map((j) => (
+                      {recent.slice(0, 4).map((j) => (
                         <button key={j.id} disabled={busy} onClick={() => pick(side, j.id)}>
                           <FileText />
                           <span dir="auto">{j.title}</span>

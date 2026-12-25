@@ -8,6 +8,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle } from "lucide-react";
 import { keepAwake } from "./awake";
+import { placeOf, prepareWord, type Place, type Seen } from "./word";
 import {
   decode,
   editorFor,
@@ -25,8 +26,9 @@ export type EditorHandle = {
   /** The file as it stands in the editor, base64. */
   save(): Promise<string>;
   select(raw: Selection["raw"]): Promise<void>;
-  /** Scroll as if the wheel had turned over this editor. */
-  scroll(turn: WheelEvent): void;
+  /** How far a Word document is scrolled. */
+  where(): Promise<Place | undefined>;
+  scrollBy(points: number): void;
 };
 type Props = {
   id: string;
@@ -37,7 +39,10 @@ type Props = {
   /** Save was chosen inside the editor. */
   onSave: (data: string) => void;
   onSelect?: (selection?: Selection) => void;
-  onScroll?: (turn: WheelEvent) => void;
+  /** The person did something here that may scroll. */
+  onMove?: () => void;
+  /** One of two documents shown together. */
+  sideBySide?: boolean;
   /** Look, scroll and copy, but do not type. */
   reading?: boolean;
 };
@@ -67,13 +72,15 @@ export function Editor({
   onReady,
   onSave,
   onSelect,
-  onScroll,
+  onMove,
+  sideBySide = false,
   reading,
 }: Props) {
   const frame = useRef<HTMLIFrameElement>(null);
   const waiting = useRef<((data: string) => void) | null>(null);
-  const events = useRef({ onDirty, onReady, onSave, onSelect, onScroll });
-  events.current = { onDirty, onReady, onSave, onSelect, onScroll };
+  const events = useRef({ onDirty, onReady, onSave, onSelect, onMove });
+  events.current = { onDirty, onReady, onSave, onSelect, onMove };
+  const counted = useRef({ pages: 1, at: 0, when: 0 });
   const [file, setFile] = useState<{ name: string; data: string }>();
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
   const [error, setError] = useState("");
@@ -111,7 +118,20 @@ export function Editor({
     select: async (raw) => {
       if (app) await restoreSelection(app.id, (m, p) => api().request(m, p), raw);
     },
-    scroll: (turn) => {
+    where: async () => {
+      if (app?.id !== "wordcraft") return;
+      if (Date.now() - counted.current.when > 5000) {
+        const { pages } = (await api().request("document.inspect", {})) as {
+          pages: number;
+        };
+        counted.current = { ...counted.current, pages, when: Date.now() };
+      }
+      const seen = (await api().request("ui.inspect", {})) as Seen;
+      const place = placeOf(seen, counted.current.pages, counted.current.at);
+      if (place) counted.current.at = place.at;
+      return place;
+    },
+    scrollBy: (points) => {
       const page = frame.current?.contentWindow as typeof window | null;
       const canvas = page?.document.querySelector("canvas");
       if (!page || !canvas) return;
@@ -122,24 +142,18 @@ export function Editor({
         bubbles: true,
         cancelable: true,
       };
-      canvas.dispatchEvent(
-        new page.PointerEvent("pointermove", { ...at, pointerType: "mouse" }),
-      );
       canvas.dispatchEvent(new page.MouseEvent("mousemove", at));
-      canvas.dispatchEvent(
-        new page.WheelEvent("wheel", {
-          ...at,
-          deltaX: turn.deltaX,
-          deltaY: turn.deltaY,
-          deltaMode: turn.deltaMode,
-        }),
-      );
+      canvas.dispatchEvent(new page.WheelEvent("wheel", { ...at, deltaY: points }));
     },
   }));
   useEffect(() => {
     let live = true;
     invoke<{ name: string; data: string }>("document_bytes", { data: { id } })
-      .then((found) => live && setFile(found))
+      .then((found) => {
+        if (!live) return;
+        if (editorFor(found.name)?.id === "wordcraft") prepareWord(sideBySide);
+        setFile(found);
+      })
       .catch((e) => {
         if (!live) return;
         setError(String(e));
@@ -243,9 +257,11 @@ export function Editor({
         events.current.onSelect?.(found);
       }, 180);
     };
-    const turned = (event: WheelEvent) => {
-      if (event.isTrusted && !event.ctrlKey) events.current.onScroll?.(event);
+    const moved = (event: Event) => {
+      const held = !(event instanceof (page as typeof window).PointerEvent) || event.buttons;
+      if (event.isTrusted && held) events.current.onMove?.();
     };
+    const moves = ["wheel", "pointerdown", "pointermove", "keydown"];
     const typed = (event: KeyboardEvent) => {
       const moving = /^(Arrow|Page|Home|End|Shift|Meta|Control|Alt)/.test(event.key);
       const copying = (event.metaKey || event.ctrlKey) && /^[acf]$/i.test(event.key);
@@ -255,13 +271,14 @@ export function Editor({
     };
     page.addEventListener("pointerup", marked, true);
     page.addEventListener("keyup", marked, true);
-    page.addEventListener("wheel", turned, { capture: true, passive: true });
+    for (const name of moves)
+      page.addEventListener(name, moved, { capture: true, passive: true });
     if (reading) page.addEventListener("keydown", typed, true);
     return () => {
       clearTimeout(timer);
       page.removeEventListener("pointerup", marked, true);
       page.removeEventListener("keyup", marked, true);
-      page.removeEventListener("wheel", turned, true);
+      for (const name of moves) page.removeEventListener(name, moved, true);
       page.removeEventListener("keydown", typed, true);
     };
   }, [state, reading]);

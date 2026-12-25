@@ -1,6 +1,7 @@
 mod agent;
 mod files;
 mod library;
+mod translator;
 use files::OfficeFormat;
 
 use agent::{Document, Outcome};
@@ -478,7 +479,7 @@ impl Engine {
     fn chat(&mut self, mut job: Job, request: &Request<'_>) -> Result<Value> {
         self.pending = None;
         cl_llm::begin();
-        let title = match request.skill {
+        let title = match request.skill.filter(|id| *id != translator::ID) {
             Some(id) => self.library_item("skill", id)?["title"]
                 .as_str()
                 .map(|t| format!("/{t}\n{}", request.text).trim().to_string()),
@@ -517,6 +518,15 @@ impl Engine {
         } else {
             Some(actions::selected(ext, &items, &sheets, request.selection)?)
         };
+        if let Some(selected) = &selected
+            && (request.skill == Some(translator::ID)
+                || request.skill.is_none() && translator::asked(&lower))
+        {
+            return self.translate_selection(job, &lower, ext, &items, &sheets, selected);
+        }
+        if request.skill == Some(translator::ID) {
+            return Err("Select the text to translate first.".into());
+        }
         if let Some(id) = request.skill.or(translate.then_some(job.skill.as_str())) {
             let skill: Skill = serde_json::from_value(self.library_item("skill", id)?)?;
             let wish = if translate { "" } else { request.text };

@@ -252,6 +252,7 @@ function App() {
   const [providerId, setProviderId] = useState("");
   const [names, setNames] = useState<string[]>([]);
   const compare = useRef<{ flush(): Promise<void> }>(null);
+  const wide = useRef(false);
   const input = useRef<HTMLInputElement>(null),
     chat = useRef<HTMLDivElement>(null);
   const t = (en: string, ar: string) => (arabic ? ar : en);
@@ -397,7 +398,10 @@ function App() {
     setUsing(undefined);
     setPicking(false);
     setAssistant(false);
-    if (next === "compare") setCollapsed(true);
+    if (next === "compare") {
+      wide.current = collapsed;
+      setCollapsed(true);
+    } else if (panel === "compare") setCollapsed(wide.current);
   };
   const open = (j: Job) => {
     show(j);
@@ -468,9 +472,9 @@ function App() {
       ),
     );
   };
-  const send = (text: string, skill = using) =>
+  const send = (text: string, skill = using, translate = false) =>
     perform(async () => {
-      if (!current || (!text.trim() && !skill)) return;
+      if (!current || (!text.trim() && !skill && !translate)) return;
       const about = attached;
       setAsked([skill && `/${skill.title}`, text].filter(Boolean).join("\n"));
       setPrompt("");
@@ -483,7 +487,7 @@ function App() {
             id: current.id,
             text,
             selection: about?.raw ?? null,
-            skill: skill?.id,
+            skill: translate ? "translate" : skill?.id,
             live: ready,
           },
         );
@@ -610,7 +614,6 @@ function App() {
   const tabs: [Panel, typeof FileText, string][] = [
     ["jobs", FolderOpen, t("Jobs", "المهام")],
     ["templates", LayoutTemplate, t("Templates", "القوالب")],
-    ["compare", Languages, t("Translation mode", "وضع الترجمة")],
     ["skills", Layers3, t("Skills", "المهارات")],
     ["guide", BookOpen, t("Guide", "الدليل")],
   ];
@@ -724,7 +727,10 @@ function App() {
           <span>{t("Workspace", "مساحة العمل")}</span>
           <ChevronRight />
           <strong dir="auto">
-            {current?.title || tabs.find(([p]) => p === panel)?.[2]}
+            {current?.title ||
+              (panel === "compare"
+                ? t("Translation mode", "وضع الترجمة")
+                : tabs.find(([p]) => p === panel)?.[2])}
           </strong>
           <div className="spacer" />
           <span className={"privacy " + (current?.cloud ? "cloud" : "")}>
@@ -802,6 +808,15 @@ function App() {
         ) : panel === "compare" ? (
           <Compare
             ref={compare}
+            original={job}
+            onBack={() =>
+              perform(async () => {
+                await keep();
+                await reload();
+                if (job) open(await call<Job>("job_get", { id: job.id }));
+                else navigate("jobs");
+              })
+            }
             arabic={arabic}
             jobs={ws.jobs}
             busy={busy}
@@ -1142,6 +1157,20 @@ function App() {
                 >
                   {t("Review", "مراجعة")}
                 </button>
+                {word && (
+                  <button
+                    aria-pressed={false}
+                    disabled={busy || !!plan || listening}
+                    title={t(
+                      "Read this document beside its translation",
+                      "اقرأ هذا المستند بجانب ترجمته",
+                    )}
+                    onClick={() => leave("compare")}
+                  >
+                    <Languages />
+                    {t("Translation mode", "وضع الترجمة")}
+                  </button>
+                )}
                 <div className="spacer" />
                 <button
                   className={"assistantToggle " + (assistant ? "chosen" : "")}
@@ -1398,6 +1427,28 @@ function App() {
                           </button>
                         </span>
                       ))}
+                    {attached && !using && (
+                      <button
+                        className="chip offer"
+                        disabled={!!plan || busy || listening}
+                        title={t(
+                          "English to Arabic, or Arabic to English. You see the translation before it goes in.",
+                          "من الإنجليزية إلى العربية أو العكس. تظهر الترجمة قبل إدراجها.",
+                        )}
+                        onClick={() =>
+                          void send(
+                            [t("Translate the selection", "ترجم النص المحدد"), prompt.trim()]
+                              .filter(Boolean)
+                              .join(". "),
+                            undefined,
+                            true,
+                          )
+                        }
+                      >
+                        <Languages />
+                        {t("Translate", "ترجمة")}
+                      </button>
+                    )}
                   </div>
                 )}
                 <textarea

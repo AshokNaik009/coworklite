@@ -4,6 +4,7 @@
 //! {"file":"/path"}                answer the next file dialog (null cancels)
 //! {"shot":"/path.tiff"}           picture of the page
 //! {"hide":true}                   hide the window, or show it again
+//! {"wheel":[x,y,dy]}              turn the wheel at a point of the page
 //! {"close":true}                  close the window as a person would
 //!
 //! Compiled only with `--features selftest`, which no release build sets.
@@ -83,7 +84,10 @@ fn step(app: &tauri::AppHandle, line: &str) -> Result<(), String> {
     if let Some(path) = request["shot"].as_str() {
         return shot(&page, path.into());
     }
-    if let Some(hide) = request["hide"].as_bool() {
+    if let Some([x, y, turn]) = request["wheel"].as_array().map(Vec::as_slice) {
+        let number = |v: &Value| v.as_f64().ok_or("Use numbers");
+        wheel(&page, number(x)?, number(y)?, number(turn)?)?;
+    } else if let Some(hide) = request["hide"].as_bool() {
         if hide { page.hide() } else { page.show() }.map_err(|e| e.to_string())?;
     } else if request["close"] == true {
         page.close().map_err(|e| e.to_string())?;
@@ -119,6 +123,64 @@ fn shot(page: &tauri::WebviewWindow, path: PathBuf) -> Result<(), String> {
         }
     })
     .map_err(|e| e.to_string())
+}
+
+/// WebKit treats this event as a person's, unlike one made in a script.
+#[cfg(target_os = "macos")]
+fn wheel(page: &tauri::WebviewWindow, x: f64, y: f64, turn: f64) -> Result<(), String> {
+    use objc2::encode::{Encoding, RefEncode};
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSPoint, NSRect};
+    use objc2_web_kit::WKWebView;
+    #[repr(C)]
+    struct CGEvent([u8; 0]);
+    // SAFETY: this is how the system declares the opaque event type.
+    unsafe impl RefEncode for CGEvent {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateScrollWheelEvent2(
+            source: *const std::ffi::c_void,
+            units: u32,
+            count: u32,
+            first: i32,
+            second: i32,
+            third: i32,
+        ) -> *mut CGEvent;
+        fn CGEventSetLocation(event: *mut CGEvent, at: NSPoint);
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> NSRect;
+        fn CFRelease(event: *mut CGEvent);
+    }
+    page.with_webview(move |view| {
+        // SAFETY: Tauri runs this on the main thread with its live WKWebView,
+        // and the event is released once AppKit has made its own copy.
+        unsafe {
+            let view = &*view.inner().cast::<WKWebView>();
+            let frame: NSRect = objc2::msg_send![view, frame];
+            let screen = CGDisplayBounds(CGMainDisplayID());
+            let event = CGEventCreateScrollWheelEvent2(std::ptr::null(), 0, 1, turn as i32, 0, 0);
+            if event.is_null() {
+                return;
+            }
+            // An event without a window is placed from the bottom of the screen.
+            let up = frame.size.height - y;
+            CGEventSetLocation(event, NSPoint::new(x, screen.size.height - up));
+            let native: *mut AnyObject =
+                objc2::msg_send![objc2::class!(NSEvent), eventWithCGEvent: event];
+            if !native.is_null() {
+                let _: () = objc2::msg_send![view, scrollWheel: native];
+            }
+            CFRelease(event);
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wheel(_: &tauri::WebviewWindow, _: f64, _: f64, _: f64) -> Result<(), String> {
+    Err("The wheel needs macOS".into())
 }
 
 #[cfg(not(target_os = "macos"))]

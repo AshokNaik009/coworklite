@@ -498,6 +498,65 @@ fn skills_rewrite_with_facts_kept_and_check_without_changing() {
 }
 
 #[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn a_selection_is_translated_and_shown_before_it_replaces_the_text() {
+    let mut o = office(vec![
+        json!({"target":"مبلغ التأمين 5,000 درهم."}),
+        json!({"target":"مبلغ التأمين 9,000 درهم."}),
+        json!({"target":"ميزانية"}),
+        json!({"target":"عنوان"}),
+    ]);
+    let (_, job) = o.add("imported.docx");
+    let before = o.items(&job);
+    let marks = mark(&before, "The deposit is AED 5,000.");
+    let plan = o.send_with(&job, "", marks.clone(), "translate");
+    assert_eq!(plan["small"], false, "{plan}");
+    let text = plan["plan"].as_str().unwrap();
+    assert!(text.contains("مبلغ التأمين 5,000"), "{plan}");
+    assert!(!text.contains("Check before you accept"), "{plan}");
+    assert_eq!(o.items(&job), before, "a plan changes nothing");
+    let plan = o.send_with(&job, "translate this", marks, "");
+    let text = plan["plan"].as_str().unwrap();
+    assert!(text.contains("Check before you accept") && text.contains("5,000"));
+    let done = o.run(&job).unwrap();
+    let after = o.items(&done);
+    assert!(after.iter().any(|i| i.text.contains("مبلغ التأمين 9,000")));
+    assert_eq!(after.len(), before.len());
+    assert_eq!(
+        done["source"], "",
+        "the document itself is not marked as translated"
+    );
+
+    // The change is tracked now, and text with open changes is refused aloud.
+    let marks = mark(&after, "مبلغ التأمين 9,000 درهم.");
+    let refused = o.send_with(&done, "", marks, "translate");
+    assert!(refused.to_string().contains("tracked change"), "{refused}");
+
+    let (_, job) = o.add("book.xlsx");
+    let items = o.items(&job);
+    let cell = items
+        .iter()
+        .find(|i| i.kind != "formula" && i.text.chars().any(char::is_alphabetic))
+        .unwrap();
+    let (sheet, at) = cell.id.split_once('!').unwrap();
+    let marks = json!({"sheet":sheet.trim_matches('\''),"range":at});
+    let plan = o.send_with(&job, "", marks, "translate");
+    assert!(plan["plan"].is_string(), "{plan}");
+    let job = o.run(&job).unwrap();
+    assert!(o.items(&job).iter().any(|i| i.text == "ميزانية"));
+
+    let (_, job) = o.add("deck.pptx");
+    let items = o.items(&job);
+    let item = items.iter().find(|i| i.id.starts_with("s1.")).unwrap();
+    let shape: u64 = item.id.split('.').nth(1).unwrap().parse().unwrap();
+    let marks = json!({"slide":0,"shapes":[shape],"text":null});
+    let plan = o.send_with(&job, "", marks, "translate");
+    assert!(plan["plan"].is_string(), "{plan}");
+    let job = o.run(&job).unwrap();
+    assert!(o.items(&job).iter().any(|i| i.text == "عنوان"));
+}
+
+#[test]
 fn only_plain_formatting_skips_the_model() {
     let items = vec![];
     let document = Document {

@@ -125,8 +125,8 @@ export function Guide({ local, arabic, settings, practice }: Props) {
             <h2>{t("03 / Translate and check", "٣ / ترجم وراجع")}</h2>
             <p>
               {t(
-                "Open the Word file, pick a Skill and choose Translate to Arabic. Tables, pictures, headers and footers stay in place, and headers and footers are not translated. In Review, compare names, amounts, dates and references against the source.",
-                "افتح ملف وورد واختر المهارة ثم الترجمة إلى العربية. تبقى الجداول والصور والترويسة والتذييل في مكانها ولا تترجم الترويسة والتذييل. راجع الأسماء والمبالغ والتواريخ والمراجع مع المصدر.",
+                "To translate part of a file, select it and choose Translate in the Assistant. For a whole Word file, choose Translate to Arabic. Tables, pictures, headers and footers stay in place, and headers and footers are not translated. In Review, compare names, amounts, dates and references against the source.",
+                "لترجمة جزء من الملف حدده واختر ترجمة في المساعد. ولترجمة ملف وورد كاملاً اختر Translate to Arabic. تبقى الجداول والصور والترويسة والتذييل في مكانها ولا تترجم الترويسة والتذييل. راجع الأسماء والمبالغ والتواريخ والمراجع مع المصدر.",
               )}
             </p>
             <p>

@@ -248,9 +248,9 @@ fn infer(
                     return Ok(content.into());
                 }
             }
-            // Qwen's empty thinking block can defeat the template's own parser.
-            // The grammar still guarantees JSON after it, so check for that.
-            let content = text.rsplit("</think>").next().unwrap_or_default().trim();
+            // Qwen's empty thinking block and Gemma's code fence can defeat the
+            // template's own parser. The JSON is still there, so check for that.
+            let content = bare(&text);
             serde_json::from_str::<Value>(content)
                 .map_err(|_| "The model gave no usable answer")?;
             return Ok(content.into());
@@ -259,6 +259,14 @@ fn infer(
         memory.feed(&[token])?;
     }
     Err("Answer exceeded the output limit".into())
+}
+
+/// The answer without a thinking block before it or a code fence around it.
+fn bare(text: &str) -> &str {
+    let text = text.rsplit("</think>").next().unwrap_or_default().trim();
+    text.strip_prefix("```")
+        .and_then(|t| t.strip_suffix("```"))
+        .map_or(text, |t| t.strip_prefix("json").unwrap_or(t).trim())
 }
 
 /// Choose the next token. Testing one token against the grammar is far cheaper
@@ -442,4 +450,18 @@ pub fn warm(role: &str, locate: Locate, messages: Value, schema: Value) -> Resul
     )?;
     post(role, Job::Warm { messages, schema })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finds_the_answer_inside_what_models_wrap_around_it() {
+        for text in [
+            "{\"target\":\"a\"}",
+            "<think>\n\n</think>\n\n{\"target\":\"a\"}",
+            "```json\n{\"target\":\"a\"}\n```",
+        ] {
+            assert_eq!(super::bare(text), "{\"target\":\"a\"}");
+        }
+    }
 }
