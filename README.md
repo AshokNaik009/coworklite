@@ -11,7 +11,13 @@ shows its plan before larger changes, and every edit can be undone.
 > **Developer preview.** Use made-up documents only. There is no signed
 > installer yet, and the local models can be wrong.
 
-**[Watch the walkthrough](docs/demo/cowork-lite-walkthrough.mp4)** (1 min 49 s): first launch, Word, Excel, PowerPoint, translation and the models. Found so far: [known issues](docs/known-issues.md).
+## Watch the demo
+
+[![Play the Cowork Lite walkthrough](docs/demo/walkthrough-poster.png)](docs/demo/cowork-lite-walkthrough.mp4)
+
+[cowork-lite-walkthrough.mp4](docs/demo/cowork-lite-walkthrough.mp4) (1 min 49 s,
+no sound) shows first launch, Word, Excel, PowerPoint, translation, the local
+models and adding your own key.
 
 ## What it does
 
@@ -139,4 +145,5 @@ The editors are [WordCraft](https://github.com/storytold/wordcraft),
 [GridCraft](https://github.com/storytold/gridcraft) and
 [DeckCraft](https://github.com/storytold/deckcraft) (MIT or Apache 2.0).
 Dictation uses [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT).
-Arabic text uses Noto Sans Arabic (SIL Open Font License).
+Arabic text uses Noto Sans Arabic. Carlito and Liberation Sans stand in for
+Calibri and Arial. All three are under the SIL Open Font License.
