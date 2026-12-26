@@ -32,10 +32,38 @@ pub struct Item {
     pub kind: String,
     pub text: String,
     style: String,
+    /// What a formula cell shows. Its text is the formula itself.
+    result: Shown,
     place: Place,
 }
 
+/// A calculated value. It follows from the cells, and TODAY() changes it
+/// overnight, so it never makes two parts different.
+#[derive(Clone, Debug, Default)]
+struct Shown(String);
+impl PartialEq for Shown {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 impl Item {
+    /// The text as a reader needs it: a formula comes with its result.
+    pub fn reading(&self) -> String {
+        if self.result.0.is_empty() {
+            self.text.clone()
+        } else {
+            format!("{} ({})", self.result.0, self.text)
+        }
+    }
+    /// What a formula cell shows, or else the text.
+    pub fn shows(&self) -> &str {
+        if self.result.0.is_empty() {
+            &self.text
+        } else {
+            &self.result.0
+        }
+    }
     /// False when the paragraph also holds a field, picture or tracked deletion
     /// that replacing its text would destroy.
     pub fn plain(&self) -> bool {
@@ -224,6 +252,7 @@ fn word_outline(surface: &mut dyn Surface) -> Result<Vec<Item>> {
             kind: kind.into(),
             text,
             style: style.into(),
+            result: Shown::default(),
             place,
         });
     };
@@ -287,6 +316,7 @@ fn word_outline(surface: &mut dyn Surface) -> Result<Vec<Item>> {
                     kind: kind.into(),
                     text: line.into(),
                     style: String::new(),
+                    result: Shown::default(),
                     place: Place::Fixed,
                 });
             }
@@ -310,6 +340,7 @@ fn sheet_outline(surface: &mut dyn Surface) -> Result<Vec<Item>> {
         let Some(range) = data["range"].as_str() else {
             continue;
         };
+        let results = surface.exec("sheet.read", json!({"sheet":name,"range":range}))?;
         let (top, left) =
             cell_at(range.split(':').next().unwrap_or_default()).ok_or("Unexpected cell range")?;
         for (r, row) in (top..).zip(data["values"].as_array().into_iter().flatten()) {
@@ -318,7 +349,12 @@ fn sheet_outline(surface: &mut dyn Surface) -> Result<Vec<Item>> {
                 if text.is_empty() {
                     continue;
                 }
-                items.push(cell_item(name, r, c, text));
+                let mut item = cell_item(name, r, c, text);
+                if item.kind == "formula" {
+                    let at = (r - top) as usize;
+                    item.result = Shown(cell_text(&results["values"][at][(c - left) as usize]));
+                }
+                items.push(item);
             }
         }
     }
@@ -338,6 +374,7 @@ fn cell_item(sheet: &str, row: u32, col: u32, text: String) -> Item {
         .into(),
         text,
         style: String::new(),
+        result: Shown::default(),
         place: Place::Cell {
             sheet: sheet.into(),
             row,
@@ -362,6 +399,7 @@ fn slide_outline(surface: &mut dyn Surface) -> Result<Vec<Item>> {
                     kind: kind.into(),
                     text: text.into(),
                     style: String::new(),
+                    result: Shown::default(),
                     place: Place::Shape { slide, id, cell },
                 });
             };
@@ -911,6 +949,7 @@ fn step(ext: &str, items: &mut Vec<Item>, sheets: &[String], action: &Action) ->
                             kind: "text".into(),
                             text,
                             style: String::new(),
+                            result: Shown::default(),
                             place: Place::Shape {
                                 slide: slide + 1,
                                 id: 0,
@@ -950,6 +989,7 @@ fn step(ext: &str, items: &mut Vec<Item>, sheets: &[String], action: &Action) ->
                         kind: "paragraph".into(),
                         text: (*line).into(),
                         style: String::new(),
+                        result: Shown::default(),
                         place: Place::Word(vec![block + k], line.len()),
                     },
                 );
@@ -1406,6 +1446,11 @@ pub fn apply(
     stop: &dyn Fn() -> bool,
 ) -> Result<()> {
     let mut state = items.to_vec();
+    let showing = if ext == "pptx" {
+        Some(slides_now(surface)?)
+    } else {
+        None
+    };
     let correct = if ext == "docx" {
         // Typed text must arrive exactly as approved.
         let was = surface.exec("tools.autocorrect", json!({}))?["enabled"] == true;
@@ -1432,7 +1477,42 @@ pub fn apply(
     if correct {
         surface.exec("tools.autocorrect", json!({"enabled":true}))?;
     }
+    if let Some((slides, at)) = showing {
+        // Only the view moves, so a failure here must not undo a good edit.
+        let _ = show_again(surface, &slides, at);
+    }
     result
+}
+
+/// The id of every slide in order, and which one is showing.
+fn slides_now(surface: &mut dyn Surface) -> Result<(Vec<u64>, usize)> {
+    let deck = surface.request("document.inspect", json!({}))?;
+    let slides = deck["slides"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["id"].as_u64())
+        .collect();
+    let at = deck["selection"]["slide"].as_u64().unwrap_or_default();
+    Ok((slides, usize::try_from(at)?))
+}
+
+/// Formatting opens every slide it touches. Go back to the one the person was
+/// on, or to the first new slide when there is one.
+fn show_again(surface: &mut dyn Surface, before: &[u64], at: usize) -> Result<()> {
+    let (slides, showing) = slides_now(surface)?;
+    if slides.is_empty() {
+        return Ok(());
+    }
+    let index = slides
+        .iter()
+        .position(|id| !before.contains(id))
+        .or_else(|| slides.iter().position(|id| before.get(at) == Some(id)))
+        .unwrap_or(at.min(slides.len() - 1));
+    if index != showing {
+        surface.exec("slide.go", json!({"index":index}))?;
+    }
+    Ok(())
 }
 
 fn word_step(

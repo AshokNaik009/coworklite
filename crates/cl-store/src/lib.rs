@@ -31,6 +31,14 @@ impl Store {
         }
         Ok(())
     }
+    /// Replace a built-in item with a newer version. It keeps its place in lists.
+    pub fn renew(&self, kind: &str, id: &str, item: Value) -> Result<()> {
+        self.0.execute(
+            "UPDATE library SET content=?3 WHERE kind=?1 AND id=?2",
+            params![kind, id, item.to_string()],
+        )?;
+        Ok(())
+    }
     pub fn list(&self, kind: &str) -> Result<Vec<Value>> {
         let mut statement = self.0.prepare(if matches!(kind, "job" | "trash") {
             "SELECT content FROM draft WHERE trashed=(?1='trash') ORDER BY rowid DESC"

@@ -557,6 +557,296 @@ fn a_selection_is_translated_and_shown_before_it_replaces_the_text() {
 }
 
 #[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn an_answer_about_a_workbook_uses_only_numbers_it_shows() {
+    let say = |text: &str| json!({"about":"","kind":"answer","message":text,"actions":[]});
+    let mut o = office(vec![
+        say("placeholder"),
+        say("It comes to 364,111."),
+        say(
+            "The cell shows it. The cell shows it. The value is in the calculated section of the outline. No edits were made.",
+        ),
+        say("It comes to 364,111."),
+        say("It is 364,222."),
+        say("It comes to 364,111."),
+        say("It lists rents. They come to 364,222."),
+    ]);
+    let (_, job) = o.add("book.xlsx");
+    let items = o.items(&job);
+    let formula = items.iter().find(|i| i.kind == "formula").unwrap();
+    assert!(!formula.shows().starts_with('='), "{formula:?}");
+    let last = |reply: &Value| {
+        let list = reply["job"]["messages"].as_array().unwrap();
+        list.last().unwrap()["text"].as_str().unwrap().to_string()
+    };
+    o.send(&job, "Hello there?");
+    let seen = o.seen.lock().unwrap().join(" ");
+    assert!(
+        seen.contains(&format!("{} ({})", formula.shows(), formula.text)),
+        "the model reads the result of {}",
+        formula.text
+    );
+    // A made-up number goes back once, and repeats are dropped.
+    let reply = o.send(&job, "What does it come to?");
+    assert_eq!(last(&reply), "The cell shows it.");
+    let reply = o.send(&job, "What does it come to?");
+    assert!(last(&reply).contains("not guessing"), "{reply}");
+    let reply = o.send(&job, "What does it list?");
+    let text = last(&reply);
+    assert!(text.starts_with("It lists rents.\n\nI left out"), "{text}");
+}
+
+#[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn workbook_figures_are_worked_out_in_code() {
+    let mut o = office(vec![edit(
+        json!([{"action":"set_cells","targets":["Rent!A10"],"values":[
+            ["Item","Q1","Q2","Total"],
+            ["Salaries",84000,88000,"=SUM(B11:C11)"],
+            ["Rent",19500,19500,"=SUM(B12:C12)"],
+            ["Travel",6100,3900,"=SUM(B13:C13)"],
+            ["Total","=SUM(B11:B13)","=SUM(C11:C13)","=SUM(D11:D13)"]
+        ]}]),
+    )]);
+    let (_, job) = o.add("book.xlsx");
+    o.send(&job, "Add this table");
+    let job = o.run(&job).unwrap();
+    let figures = figures::Figures::new(&o.items(&job));
+    let facts = figures.facts();
+    for line in [
+        "column Total, from highest to lowest: Salaries 172000, Rent 39000, Travel 10000. Sum 221000",
+        "row Total, columns from highest to lowest: Q2 111400, Q1 109600",
+    ] {
+        assert!(facts.contains(line), "{facts}");
+    }
+    let sums = figures.sums("How much are rent and travel together?");
+    assert!(
+        sums.contains("column Total: Rent + Travel = 49000"),
+        "{sums}"
+    );
+    assert_eq!(figures.sums("How much is the rent?"), "");
+    for wrong in [
+        "The most expensive quarter is Q2, with a total of 172,000.",
+        "Salaries come to 172000, followed by Rent with 10000.",
+    ] {
+        assert!(figures.misplaced(wrong).unwrap().is_some(), "{wrong}");
+    }
+    for right in [
+        "Salaries cost the most: 172,000. Rent is 39,000 and Travel 10,000.",
+        "The total for Q2 is 111400.",
+        "Rent and Travel come to 49,000 together.",
+        "Everything together is 221000.",
+        "It lists Salaries, Rent and Travel, with a grand total of 221000.",
+        "Q1 and Q2 come to 109600 and 111400.",
+        "The totals for Q1 to Q2 are 109600, 111400.",
+    ] {
+        assert_eq!(figures.misplaced(right).unwrap(), None, "{right}");
+    }
+}
+
+#[test]
+fn a_bigger_font_needs_no_model() {
+    let items = vec![];
+    let mut document = Document {
+        ext: "docx",
+        items: &items,
+        sheets: &[],
+        selected: None,
+    };
+    // An understood request is checked against this empty file and refused;
+    // one left for the model comes back as nothing.
+    for text in [
+        "Make the font bigger",
+        "make the font size bigger",
+        "increase the font size",
+        "please make the text smaller",
+    ] {
+        assert!(!matches!(agent::quick(&document, text), Ok(None)), "{text}");
+    }
+    for text in [
+        "make the font Arial",
+        "make the text shorter",
+        "make the font bold",
+    ] {
+        assert!(matches!(agent::quick(&document, text), Ok(None)), "{text}");
+    }
+    document.ext = "xlsx";
+    assert!(matches!(
+        agent::quick(&document, "make the font bigger"),
+        Ok(None)
+    ));
+}
+
+#[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn a_check_compares_dates_in_code() {
+    let mut o = office(vec![
+        edit(
+            json!([{"action":"set_cells","targets":["Rent!A10"],"values":[
+            ["The lease starts on 1 January 2027 and ends on 31 December 2027."]]}]),
+        ),
+        json!({"target":"- \"starts on 1 January 2027 and ends on 31 December 2027\" is a zero-duration contract.\n- The tenant's name is missing."}),
+        json!({"target":"- The contract has zero duration."}),
+        edit(
+            json!([{"action":"set_cells","targets":["Rent!A11"],"values":[
+            ["Parking is valid from 5 May 2027 to 1 May 2027."]]}]),
+        ),
+        json!({"target":"- The end date is before the start date."}),
+    ]);
+    let (_, job) = o.add("book.xlsx");
+    o.send(&job, "Add this line");
+    let job = o.run(&job).unwrap();
+    let last = |reply: &Value| {
+        let list = reply["job"]["messages"].as_array().unwrap();
+        list.last().unwrap()["text"].as_str().unwrap().to_string()
+    };
+    let text = last(&o.send_with(&job, "", Value::Null, "check-before-sending"));
+    let (model, aside) = text.split_once("Set aside").unwrap();
+    assert!(model.contains("name is missing"), "{text}");
+    assert!(!model.contains("zero-duration"), "{text}");
+    assert!(aside.contains("zero-duration"), "{text}");
+    let text = last(&o.send_with(&job, "", Value::Null, "check-before-sending"));
+    assert!(
+        text.contains("Nothing else was reported.\n\nSet aside"),
+        "{text}"
+    );
+
+    o.send(&job, "Add this line too");
+    let job = o.run(&job).unwrap();
+    let text = last(&o.send_with(&job, "", Value::Null, "check-before-sending"));
+    assert!(
+        text.contains("the end date 1 May 2027 is before the start date 5 May 2027"),
+        "{text}"
+    );
+    assert!(!text.contains("Set aside"), "{text}");
+}
+
+#[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn an_older_built_in_skill_is_renewed() {
+    let o = office(vec![]);
+    let id = "check-before-sending";
+    let new = o.engine.library_item("skill", id).unwrap();
+    let mut old = new.clone();
+    old["version"] = json!(1);
+    old["prompt"] = json!("old");
+    o.engine.store.renew("skill", id, old).unwrap();
+    let bin = std::env::var_os("CL_TEST_CRAFT").unwrap();
+    let again = Engine::open(&o.folder.join("data"), Path::new(&bin)).unwrap();
+    assert_eq!(again.library_item("skill", id).unwrap(), new);
+}
+
+#[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn a_whole_translation_settles_names_first_and_tries_a_wrong_part_again() {
+    let company = "سامبل بروبرتيز ذ.م.م";
+    let target = |text: String| json!({"target":text});
+    let mut o = office(vec![
+        // The letter is short enough to be searched for names in one go.
+        json!({"names":[
+            {"name":"Sample Properties LLC","spelling":company},
+            {"name":"Example Tenant","spelling":"إكزامبل تينانت"},
+            {"name":"Tenant","spelling":"تينانت"},
+            {"name":"Not in the text","spelling":"غير موجود"}]}),
+        target("إشعار الإيجار".into()),
+        // The code stands where the company belongs. The second try is right.
+        target("ترسل DXB-2026-014 هذا إلى المستأجر النموذجي.".into()),
+        target(format!("ترسل {company} هذا إلى المستأجر النموذجي.")),
+        // Both tries lose something. The first loses less.
+        target("المرجع DXB-2026-014 والإيجار مستحق.".into()),
+        target("المرجع والإيجار مستحق.".into()),
+        // This one never leaves English.
+        target("Thank you.".into()),
+        target("Thank you.".into()),
+    ]);
+    let template = o
+        .engine
+        .call(
+            "template_create",
+            json!({"title":"Notice","body":"# Rent notice\nSample Properties LLC sends this to Example Tenant.\nReference DXB-2026-014, rent AED 5,000 is due.\nThank you."}),
+            None,
+        )
+        .unwrap();
+    let job = o
+        .engine
+        .call(
+            "job_create",
+            json!({"title":"Notice","template":template["id"],"values":{}}),
+            None,
+        )
+        .unwrap();
+    let plan = o.send(&job, "Translate this to Arabic");
+    assert!(plan["plan"].is_string(), "{plan}");
+    let done = o.run(&job).unwrap();
+    let body = done["body"].as_str().unwrap();
+    assert!(body.contains(&format!("ترسل {company} هذا")), "{body}");
+    assert!(body.contains("المرجع DXB-2026-014"), "{body}");
+    assert!(body.contains("Thank you."), "{body}");
+    let messages = done["messages"].as_array().unwrap();
+    let note = messages.last().unwrap()["text"].as_str().unwrap();
+    assert!(note.contains("5,000 is missing"), "{note}");
+    assert!(note.contains("Still in English: p4"), "{note}");
+    assert!(!note.contains("wrong name"), "{note}");
+
+    let seen = o.seen.lock().unwrap();
+    assert_eq!(seen.len(), 8);
+    let sent = |at: usize| -> Value {
+        let messages: Value = serde_json::from_str(&seen[at]).unwrap();
+        serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(sent(2)["neighbours"], json!(["Rent notice"]));
+    assert_eq!(
+        sent(2)["names"],
+        json!([{"name":"Sample Properties LLC","spelling":company},
+            {"name":"Example Tenant","spelling":"إكزامبل تينانت"}])
+    );
+    assert!(sent(2)["problems"].is_null());
+    assert!(
+        sent(3)["problems"]
+            .to_string()
+            .contains("Sample Properties LLC")
+    );
+    assert_eq!(sent(4)["names"], json!([]));
+}
+
+#[test]
+#[ignore = "requires CL_TEST_CRAFT"]
+fn an_open_tracked_change_says_how_to_accept_it() {
+    let mut o = office(vec![json!({"target":"مبلغ التأمين 5,000 درهم."})]);
+    let (_, job) = o.add("imported.docx");
+    let last = |reply: &Value| {
+        let list = reply["job"]["messages"].as_array().unwrap();
+        list.last().unwrap()["text"].as_str().unwrap().to_string()
+    };
+    let marks = mark(&o.items(&job), "The deposit is AED 5,000.");
+    o.send_with(&job, "", marks, "translate");
+    let done = o.run(&job).unwrap();
+    let items = o.items(&done);
+    // The editor counts the struck-out words too, so all of it is longer.
+    let mut marks = mark(&items, "مبلغ التأمين 5,000 درهم.");
+    marks["anchor"]["off"] = json!(9999);
+    let refused = last(&o.send_with(&done, "", marks.clone(), "translate"));
+    assert!(
+        refused.contains("tracked change that is still open"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("Review tab") && !refused.contains("picture"),
+        "{refused}"
+    );
+    assert_eq!(o.items(&done), items);
+
+    // Following that advice works: select the paragraph and press Accept once.
+    let stored = o.engine.store.job(done["id"].as_str().unwrap()).unwrap();
+    let mut session = o.engine.open_headless(&stored).unwrap();
+    session.exec("select.range", marks).unwrap();
+    session.exec("review.accept", json!({"next":true})).unwrap();
+    let after = actions::outline(&mut session, "docx").unwrap();
+    let item = after.iter().find(|i| i.text.starts_with("مبلغ")).unwrap();
+    assert!(item.plain(), "{item:?}");
+}
+
+#[test]
 fn only_plain_formatting_skips_the_model() {
     let items = vec![];
     let document = Document {

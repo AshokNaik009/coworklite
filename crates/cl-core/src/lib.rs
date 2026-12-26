@@ -1,4 +1,5 @@
 mod agent;
+mod figures;
 mod files;
 mod library;
 mod translator;
@@ -205,8 +206,13 @@ impl Engine {
         }
         let known = store.list("skill")?;
         for skill in skills {
-            if !known.iter().any(|k| k["id"] == skill.id) {
-                store.add("skill", &skill.id, json!(skill))?;
+            match known.iter().find(|k| k["id"] == skill.id) {
+                None => store.add("skill", &skill.id, json!(skill))?,
+                // Nobody can edit a saved skill, so an older one is our own.
+                Some(old) if old["version"].as_u64() < Some(skill.version.into()) => {
+                    store.renew("skill", &skill.id, json!(skill))?;
+                }
+                Some(_) => (),
             }
         }
         Ok(Self {
@@ -701,9 +707,16 @@ impl Engine {
     ) -> Result<String> {
         let parts = selected.map_or_else(|| items.to_vec(), |s| s.items(items));
         let mut found = Vec::new();
+        let mut periods = Vec::new();
         for item in &parts {
             for text in cl_check::leftovers(&item.text)? {
                 found.push(format!("- {}: {text}", item.id));
+            }
+            for period in cl_check::periods(&item.text)? {
+                if let Some(problem) = period.problem() {
+                    found.push(format!("- {}: {problem}", item.id));
+                }
+                periods.push(period);
             }
         }
         if !job.findings.is_empty() {
@@ -725,8 +738,9 @@ impl Engine {
         let mut source = String::new();
         let mut unread = 0;
         for item in parts.iter().filter(|i| i.kind != "blank") {
-            if source.len() + item.text.len() < room {
-                source.push_str(&item.text);
+            let text = item.reading();
+            if source.len() + text.len() < room {
+                source.push_str(&text);
                 source.push('\n');
             } else {
                 unread += 1;
@@ -741,12 +755,33 @@ impl Engine {
             skill.temperature,
             skill.max_output_tokens,
         )?;
+        // Code decides the order of dates. A remark it has shown to be wrong
+        // is kept apart, and still shown.
+        let answer = cl_llm::skill_answer(skill, &answer)?;
+        let (mut kept, mut aside) = (Vec::new(), Vec::new());
+        for line in answer.trim().lines() {
+            if cl_check::wrong_about_dates(line, &periods)? {
+                aside.push(line);
+            } else {
+                kept.push(line);
+            }
+        }
+        if kept.iter().all(|line| line.trim().is_empty()) {
+            kept = vec!["Nothing else was reported."];
+        }
         let _ = write!(
             report,
             "\n\n{}, read by the model:\n{}",
             skill.title,
-            cl_llm::skill_answer(skill, &answer)?.trim()
+            kept.join("\n").trim()
         );
+        if !aside.is_empty() {
+            let _ = write!(
+                report,
+                "\n\nSet aside, because the app compared these dates and the end is after the start:\n{}",
+                aside.join("\n")
+            );
+        }
         if unread > 0 {
             let _ = write!(
                 report,
@@ -858,34 +893,75 @@ impl Engine {
         let (items, sheets) = self.outline(job, live)?;
         let mut list = Vec::new();
         let mut problems = Vec::new();
+        let mut doubts = Vec::new();
+        let mut names = translator::Names::new();
+        if translate {
+            if live && let Some(window) = &mut self.window {
+                window.request("cowork.progress", json!({"done":0,"total":parts.len()}))?;
+            }
+            let (found, unread) = self.all_names(job, parts)?;
+            names = found;
+            if unread {
+                doubts.push(
+                    "the names in some of the text could not be settled first, so check every name"
+                        .into(),
+                );
+            }
+        }
         for (done, (item, action)) in parts.iter().zip(actions).enumerate() {
             if !item.plain() {
-                problems.push(format!(
-                    "{} holds a field, picture or tracked change",
-                    item.id
-                ));
+                problems.push(self.obstacle(job, item));
                 continue;
             }
             if live && let Some(window) = &mut self.window {
                 window.request("cowork.progress", json!({"done":done,"total":parts.len()}))?;
             }
             let text = item.text.trim();
-            let (messages, schema) = cl_llm::skill_request(skill, text, wish);
-            let mut once = || {
-                let answer = self.ask(
-                    job,
-                    role,
-                    &messages,
-                    &schema,
-                    skill.temperature,
-                    skill.max_output_tokens,
-                )?;
-                cl_llm::skill_answer(skill, &answer)
+            let near = if translate {
+                translator::before(&items, item)
+            } else {
+                ""
             };
-            let target = once().or_else(|_| once());
+            let known = translator::known(&names, text);
+            let (messages, schema) = cl_llm::skill_request_near(skill, text, wish, near, &known);
+            let mut once = |messages: &Value| -> Result<(String, Vec<String>)> {
+                let limit = skill.max_output_tokens;
+                let answer = self.ask(job, role, messages, &schema, skill.temperature, limit)?;
+                let new = cl_llm::skill_answer(skill, &answer)?;
+                if !translate {
+                    return Ok((new, Vec::new()));
+                }
+                if translator::untranslated(text, &new) {
+                    return Err("the model did not translate it".into());
+                }
+                let flaws = translator::flaws(text, &new, &names)?;
+                Ok((new, flaws))
+            };
+            let mut target = once(&messages);
+            // One more try, told what was wrong. The better of the two is kept.
+            if !cl_llm::cancelled() {
+                match &target {
+                    Ok((_, flaws)) if flaws.is_empty() => (),
+                    Ok((_, flaws)) => {
+                        if let Ok(second) = once(&cl_llm::skill_retry(&messages, flaws))
+                            && second.1.len() < flaws.len()
+                        {
+                            target = Ok(second);
+                        }
+                    }
+                    Err(e) if translate => {
+                        target = once(&cl_llm::skill_retry(&messages, &[e.to_string()]));
+                    }
+                    Err(_) => target = once(&messages),
+                }
+            }
             if cl_llm::cancelled() {
                 return Err(cl_llm::STOPPED.into());
             }
+            let target = target.map(|(new, flaws)| {
+                doubts.extend(flaws.iter().map(|flaw| format!("{}: {flaw}", item.id)));
+                new
+            });
             match target {
                 Ok(new) if new.trim() == text => (),
                 Ok(new) => {
@@ -939,6 +1015,13 @@ impl Engine {
                 "Left as it was"
             };
             let _ = write!(note, "\n\n{label}: {}.", problems.join("; "));
+        }
+        if !doubts.is_empty() {
+            let _ = write!(
+                note,
+                "\n\nCheck these against the original:\n- {}",
+                doubts.join("\n- ")
+            );
         }
         Ok((bytes, note))
     }

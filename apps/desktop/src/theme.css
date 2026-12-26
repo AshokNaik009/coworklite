@@ -334,6 +334,8 @@ article,
 }
 .hero small {
   color: #85d69c;
+  font-size: 13px;
+  letter-spacing: 0;
 }
 .hero p {
   color: #fafafa;
@@ -880,6 +882,13 @@ pre {
   align-items: center;
   gap: 6px;
   color: var(--green);
+}
+.models details {
+  margin-bottom: 12px;
+}
+.models summary {
+  cursor: pointer;
+  font-weight: 500;
 }
 .setup .models {
   margin: 0;

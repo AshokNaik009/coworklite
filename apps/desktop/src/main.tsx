@@ -563,7 +563,12 @@ function App() {
   const undo = () =>
     perform(async () => {
       const latest = await flush();
-      show(await call<Job>("run_undo", { id: latest?.id }));
+      const j = await call<Job>("run_undo", { id: latest?.id });
+      setSelection(undefined);
+      if (ready && (await editor.current?.reload().catch(() => false))) {
+        setJob(j);
+        setDirty(false);
+      } else show(j);
       await reload();
       setNotice(t("Previous version restored", "تمت استعادة النسخة السابقة"));
     });
@@ -863,8 +868,8 @@ function App() {
                   <div>
                     <small>
                       {t(
-                        "LEGAL TRANSLATION  /  UAE",
-                        "الترجمة القانونية  /  الإمارات",
+                        "Word, Excel and PowerPoint",
+                        "وورد وإكسل وباوربوينت",
                       )}
                     </small>
                     <h1>

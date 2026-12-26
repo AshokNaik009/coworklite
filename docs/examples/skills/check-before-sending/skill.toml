@@ -1,5 +1,5 @@
 id = "check-before-sending"
-version = 1
+version = 2
 title = "Check before sending"
 task = "check"
 model_role = "doer"

@@ -1,5 +1,6 @@
 //! Turns a request into checked actions. The model only proposes; everything
 //! it returns is validated and rehearsed here before a person sees it.
+use crate::figures::Figures;
 use cl_craft::actions::{self, Action, Item, Rehearsal, Selected};
 use cl_types::{Job, Result};
 use regex::Regex;
@@ -47,6 +48,8 @@ impl Document<'_> {
     }
 }
 
+const LONGEST_ANSWER: usize = 600;
+
 const RULES: &str = "You are the planning assistant in an app that edits office files for a legal translation office. You never edit directly: you return a plan and a person approves it.
 
 Reply with one JSON object and nothing else:
@@ -54,7 +57,7 @@ Reply with one JSON object and nothing else:
 about comes first: in one or two sentences, quote the exact words and values involved and compare them if needed. Never write an id there. Then fill in the rest to match.
 kind is one of:
 - edit: the request asks for a change. actions lists every change. Leave out message.
-- answer: the request asks a question. Put the answer in message, based only on the outline. actions is [].
+- answer: the request asks a question. Put only the answer in message, based only on the outline: one to three short sentences, each fact once. Never comment on actions, edits, the outline or how you answered. actions is [].
 - question: only when a needed fact is missing or these actions cannot do it. Ask or explain in message. actions is [].
 For placement, wording and layout, choose the sensible option yourself and return edit. The person reviews the plan before it runs.";
 
@@ -102,7 +105,8 @@ To translate the document to Arabic, return kind translate with no actions."
         }
         "xlsx" => {
             "Actions for this Excel workbook. Ids look like Sheet1!B2. Targets may also be ranges (Sheet1!A1:C9), columns (Sheet1!B:B) or rows (Sheet1!5:5). \"headings\" means the first filled row.
-Each outline line is one row, as cell address then content; text is in quotes. An address such as Rent!A2 is a place, not a value: to change the item called \"X2\", find the row whose text says \"X2\" and use the addresses in that row. A total goes in the first empty row under the data.
+Each outline line is one row, as cell address then content; text is in quotes. A formula cell shows its result, then the formula in brackets: 1200 (=SUM(B2:B4)) means the cell says 1200.
+To answer a question, use only numbers written in the outline, calculated or requested_sums. calculated holds rankings and sums worked out by the app: for most, least, highest or lowest, quote the first or last entry of the right line. Keep each number with its own label. Never add, subtract or average yourself. If the answer needs a number that is not there, say so and offer to add a formula. An address such as Rent!A2 is a place, not a value: to change the item called \"X2\", find the row whose text says \"X2\" and use the addresses in that row. A total goes in the first empty row under the data.
 - {\"action\":\"set_cells\",\"targets\":[\"Sheet1!B2\"],\"values\":[[5000,\"text\"],[6000,\"=B2*12\"]]} fills cells from the target's first cell, row by row. Use numbers for numbers and strings starting with = for formulas.
 - {\"action\":\"replace_text\",\"find\":\"old\",\"replace\":\"new\"} changes every match.
 - {\"action\":\"delete_part\",\"targets\":[...]} clears cells, or deletes whole rows given as Sheet1!5:5.
@@ -203,7 +207,7 @@ pub fn schema(ext: &str, cloud: bool) -> Value {
         shapes.push(shape("insert_after", insert, &[]));
     }
     let about = json!({"type":"string","maxLength":400});
-    let message = json!({"type":"string","maxLength":900});
+    let message = json!({"type":"string","maxLength":LONGEST_ANSWER});
     let actions = json!({"type":"array","maxItems":30,"items":{"anyOf":shapes}});
     if cloud {
         // Other services want one plain object at the top.
@@ -249,7 +253,7 @@ fn read(document: &Document<'_>, request: &str, budget: usize) -> Reading {
         .map(String::from)
         .collect();
     let line = |item: &Item| {
-        let text = item.text.replace('\n', " ⏎ ");
+        let text = item.reading().replace('\n', " ⏎ ");
         let short: String = text.chars().take(LONGEST).collect();
         let cut = short.len() < text.len();
         (
@@ -452,10 +456,106 @@ fn parse(document: &Document<'_>, reading: &Reading, text: &str) -> Result<Outco
         }
         "translate" if document.ext == "docx" => Ok(Outcome::Translate),
         "answer" | "question" if !reply.message.trim().is_empty() => {
-            Ok(Outcome::Say(reply.message.trim().to_string()))
+            Ok(Outcome::Say(tidy(&reply.message)))
         }
         _ => Err("kind must be edit, answer or question, with a message".into()),
     }
+}
+
+/// Drop repeated sentences, and an unfinished one when the answer ran out of
+/// room. A small model does both.
+fn tidy(message: &str) -> String {
+    let message = message.trim();
+    let mut seen = BTreeSet::new();
+    let mut out = String::new();
+    let full = message.chars().count() >= LONGEST_ANSWER - 5;
+    let mut rest = message;
+    while !rest.is_empty() {
+        let end = rest
+            .char_indices()
+            .find(|(i, c)| {
+                *c == '\n'
+                    || matches!(c, '.' | '!' | '?' | '؟')
+                        && rest[i + c.len_utf8()..].starts_with(char::is_whitespace)
+            })
+            .map(|(i, c)| i + c.len_utf8());
+        let (part, next) = rest.split_at(end.unwrap_or(rest.len()));
+        let cut = full && end.is_none() && !part.ends_with(['.', '!', '?', '؟']);
+        let key = part.trim().to_lowercase();
+        let about_itself = [
+            "no action",
+            "no edit",
+            "no change",
+            "no calculation",
+            "no further",
+            "the answer is based",
+            "this answer is based",
+            "the response is",
+            "this is a question",
+        ]
+        .iter()
+        .any(|s| key.starts_with(s))
+            // Our own names for what it reads mean nothing to the person.
+            || [
+                "in the outline",
+                "of the outline",
+                "the outline provided",
+                "requested_sums",
+                "calculated section",
+                "does not require modification",
+                "clearly identified",
+            ]
+            .iter()
+            .any(|s| key.contains(s));
+        if key.is_empty() || !cut && !about_itself && seen.insert(key) || out.trim().is_empty() {
+            out.push_str(part);
+        }
+        rest = next;
+    }
+    out.trim().to_string()
+}
+
+/// Numbers in an answer about a workbook that no cell shows. The model must
+/// read totals, not work them out. Small counts such as "3 items" may pass.
+fn unknown_numbers(
+    document: &Document<'_>,
+    figures: &Figures,
+    request: &str,
+    answer: &str,
+) -> Result<Vec<String>> {
+    let number = Regex::new(r"\d+(?:[,٬]\d{3})*(?:\.\d+)?")?;
+    let read = |text: &str| -> Option<f64> { text.replace([',', '٬'], "").parse().ok() };
+    let mut known: Vec<f64> = Vec::new();
+    let worked_out = [figures.facts(), figures.sums(request)];
+    for text in document
+        .items
+        .iter()
+        .map(Item::shows)
+        .chain(document.items.iter().map(|i| i.text.as_str()))
+        .chain([request])
+        .chain(worked_out.iter().map(String::as_str))
+    {
+        known.extend(number.find_iter(text).filter_map(|m| read(m.as_str())));
+    }
+    // Cell addresses are places, not amounts.
+    let places = Regex::new(r"\$?\b[A-Za-z]{1,3}\$?\d+\b")?;
+    let answer = places.replace_all(answer, " ");
+    Ok(number
+        .find_iter(&answer)
+        .filter(|m| {
+            let digits = m.as_str().split_once('.').map_or(0, |(_, d)| d.len());
+            let Some(value) = read(m.as_str()) else {
+                return true;
+            };
+            let near = 0.5 * 10f64.powi(-i32::try_from(digits).unwrap_or(0)) + 1e-9;
+            let count = digits == 0 && value <= 12.0;
+            !count
+                && !known
+                    .iter()
+                    .any(|k| (k - value).abs() <= near || (k * 100.0 - value).abs() <= near)
+        })
+        .map(|m| m.as_str().to_string())
+        .collect())
 }
 
 /// What the model reads. The parts that stay the same between requests come
@@ -477,8 +577,14 @@ fn messages(document: &Document<'_>, job: &Job, request: &str) -> Result<(Vec<Va
         .rev()
         .map(|m| json!({"from":m.role,"text":m.text.chars().take(500).collect::<String>()}))
         .collect();
-    let mut content = json!({"file":job.document,"outline":reading.text,
-        "earlier_conversation":history});
+    let mut content = json!({"file":job.document,"outline":reading.text});
+    let mut sums = String::new();
+    if document.ext == "xlsx" {
+        let figures = Figures::new(document.items);
+        content["calculated"] = json!(figures.facts());
+        sums = figures.sums(request);
+    }
+    content["earlier_conversation"] = json!(history);
     if let Some(selected) = document.selected {
         let mut length = 0;
         let mut parts = Vec::new();
@@ -491,6 +597,9 @@ fn messages(document: &Document<'_>, job: &Job, request: &str) -> Result<(Vec<Va
             return Err("That is a lot of selected text. Select a smaller part, or remove the selection to ask about the whole file.".into());
         }
         content["selected"] = json!(parts);
+    }
+    if !sums.is_empty() {
+        content["requested_sums"] = json!(sums);
     }
     content["request"] = json!(request);
     Ok((
@@ -519,7 +628,29 @@ pub fn plan(
     let (mut messages, reading) = messages(document, job, request)?;
     let schema = schema(document.ext, job.cloud);
     let first = ask(&Value::Array(messages.clone()), &schema)?;
-    let problem = match parse(document, &reading, &first) {
+    let check = |outcome: Outcome| -> Result<Outcome> {
+        if document.ext == "xlsx"
+            && let Outcome::Say(answer) = &outcome
+        {
+            let figures = Figures::new(document.items);
+            let unknown = unknown_numbers(document, &figures, request, answer)?;
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "no cell shows {}. Use only numbers from the outline, without calculating",
+                    unknown.join(" or ")
+                )
+                .into());
+            }
+            if let Some((number, label)) = figures.misplaced(answer)? {
+                return Err(format!(
+                    "{number} is not the figure for {label}. Read the line for {label} again"
+                )
+                .into());
+            }
+        }
+        Ok(outcome)
+    };
+    let problem = match parse(document, &reading, &first).and_then(check) {
         Ok(outcome) => return Ok(outcome),
         Err(e) => e.to_string(),
     };
@@ -527,8 +658,39 @@ pub fn plan(
     messages.push(json!({"role":"user","content":format!(
         "That plan cannot be used: {problem}. Return one corrected JSON object for the same request.")}));
     let second = ask(&Value::Array(messages), &schema)?;
-    parse(document, &reading, &second)
-        .map_err(|e| format!("The assistant could not make a usable plan. {e}.").into())
+    let second = parse(document, &reading, &second);
+    if let Ok(Outcome::Say(answer)) = &second {
+        // Keep the sentences the sheet bears out, if the answer itself is one.
+        let end = Regex::new(r"[.!?؟](?:\s+|$)|\n+")?;
+        let mut from = 0;
+        let mut kept = Vec::new();
+        let mut dropped = false;
+        for to in end.find_iter(answer).map(|m| m.end()).chain([answer.len()]) {
+            let sentence = answer[from..to].trim();
+            from = to;
+            if sentence.is_empty() {
+                continue;
+            }
+            if check(Outcome::Say(sentence.into())).is_ok() {
+                kept.push(sentence);
+            } else if kept.is_empty() {
+                break;
+            } else {
+                dropped = true;
+            }
+        }
+        if !kept.is_empty() {
+            let mut text = kept.join(" ");
+            if dropped {
+                text.push_str("\n\nI left out a figure that I could not find in the sheet.");
+            }
+            return Ok(Outcome::Say(text));
+        }
+        return Ok({
+            Outcome::Say("I could not answer that using only the numbers in this workbook, so I am not guessing. Ask me to add a formula for it, and the sheet will work it out.".into())
+        });
+    }
+    second.map_err(|e| format!("The assistant could not make a usable plan. {e}.").into())
 }
 
 /// Plain formatting requests, understood without a model. Every word must fit;
@@ -553,6 +715,8 @@ pub fn quick(document: &Document<'_>, request: &str) -> Result<Option<Outcome>> 
         format!(
             r"^(?:make|set|change) (?:the )?(?P<how>(?:font|text) size (?:to )?.+?)(?: (?:of|for|in|on) (?P<what>{it}|{everywhere}))?$"
         ),
+        r"^(?:make|set|change) (?:the |my )?(?:font|text)(?: size)? (?:to )?(?P<how>.+)$"
+            .to_string(),
         r"^(?P<up>increase|decrease|reduce) (?:the )?(?:font|text)(?: size)?$".to_string(),
         r"^(?:make )?(?P<how>.+)$".to_string(),
     ];
@@ -570,10 +734,14 @@ pub fn quick(document: &Document<'_>, request: &str) -> Result<Option<Outcome>> 
     let Some((what, how, up)) = found else {
         return Ok(None);
     };
+    let whole =
+        Regex::new(r"^(?:make|set|change|increase|decrease|reduce) (?:the |my )?(?:font|text)\b")?;
     let marked = Regex::new(&format!("^{it}$"))?;
     let target = match &what {
         Some(what) if !marked.is_match(what) => "headings",
         _ if document.selected.is_some() => "selection",
+        // Without a selection, the size of "the font" is the whole document's.
+        _ if document.ext != "xlsx" && whole.is_match(&text) => "all",
         _ => return Ok(None),
     };
     let mut font = Action {
@@ -625,6 +793,13 @@ pub fn quick(document: &Document<'_>, request: &str) -> Result<Option<Outcome>> 
                     return Ok(None);
                 }
             }
+        }
+    }
+    if target == "all" {
+        let mut only = font.clone();
+        only.resize = None;
+        if json!(only) != blank || align.is_some() {
+            return Ok(None);
         }
     }
     let mut list = Vec::new();

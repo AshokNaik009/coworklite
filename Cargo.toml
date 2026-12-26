@@ -42,3 +42,16 @@ opt-level = 3
 
 [profile.dev.package.llama-cpp-4]
 opt-level = 3
+
+# They unpack the editors, which takes many seconds unoptimised.
+[profile.dev.package.tauri-utils]
+opt-level = 3
+
+[profile.dev.package.brotli-decompressor]
+opt-level = 3
+
+[profile.dev.package.alloc-stdlib]
+opt-level = 3
+
+[profile.dev.package.alloc-no-stdlib]
+opt-level = 3

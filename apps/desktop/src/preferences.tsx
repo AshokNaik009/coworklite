@@ -15,6 +15,8 @@ type Model = {
   downloaded: number;
   state: string;
 };
+/** Nothing in the app runs these yet, so they are not offered for download. */
+const unused = ["vision", "large"];
 const gb = (n: number) => `${(n / 1e9).toFixed(2)} GB`;
 
 export function usePreferences(open: boolean, local: boolean) {
@@ -105,7 +107,7 @@ export function usePreferences(open: boolean, local: boolean) {
                 <progress value={downloaded} max={size} />
               )}
             </div>
-            <div className="row">
+            {(installed || !unused.includes(role)) && <div className="row">
               {state === "Not installed" && (
                 <button
                   type="button"
@@ -137,7 +139,7 @@ export function usePreferences(open: boolean, local: boolean) {
                   </>
                 )}
               </button>
-            </div>
+            </div>}
           </div>
         );
       };
@@ -148,10 +150,17 @@ export function usePreferences(open: boolean, local: boolean) {
         {local
           ? "The Doer plans edits and answers questions. The Reader translates. Both run on this computer."
           : "Downloads available. This build has no inference engine."}{" "}
-        With Whisper downloaded, dictation uses it instead of macOS.{" "}
-        Scan reading and the 27B Doer are not connected yet.
+        With Whisper downloaded, dictation uses it instead of macOS.
       </p>
-      {models.map(row)}
+      {models.filter((m) => !unused.includes(m.role)).map(row)}
+      <details>
+        <summary>Not used yet</summary>
+        <p>
+          Scan reading and the 27B Doer are not connected yet. You do not need
+          these files.
+        </p>
+        {models.filter((m) => unused.includes(m.role)).map(row)}
+      </details>
       {error && <p role="alert">{error}</p>}
       <p>
         Downloads use pinned Hugging Face files. SHA-256 is checked before

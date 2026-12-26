@@ -8,6 +8,9 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle } from "lucide-react";
 import { keepAwake } from "./awake";
+import { editorCode } from "./code";
+import { reopen } from "./reopen";
+import { addFonts, followTheme, prepareGrid } from "./look";
 import { placeOf, prepareWord, type Place, type Seen } from "./word";
 import {
   decode,
@@ -25,6 +28,8 @@ export type EditorHandle = {
   request: Api["request"];
   /** The file as it stands in the editor, base64. */
   save(): Promise<string>;
+  /** Show the stored file again without restarting. False: restart the editor. */
+  reload(): Promise<boolean>;
   select(raw: Selection["raw"]): Promise<void>;
   /** How far a Word document is scrolled. */
   where(): Promise<Place | undefined>;
@@ -47,19 +52,7 @@ type Props = {
   reading?: boolean;
 };
 
-/** The editors come without Arabic letters and would draw empty boxes. */
-async function addArabic(request: Api["request"]) {
-  for (const name of ["NotoSansArabic-Regular.ttf", "NotoSansArabic-Bold.ttf"]) {
-    const file = await fetch(`/fonts/${name}`);
-    if (!file.ok) throw new Error(`${name} is missing from this build.`);
-    const data = encode(new Uint8Array(await file.arrayBuffer()));
-    // Refused when the editor still has it from last time, which is fine.
-    await request("engine.execute", {
-      command: "font.add",
-      params: { name, data },
-    }).catch(() => undefined);
-  }
-}
+window.editorCode = editorCode;
 
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
@@ -95,6 +88,11 @@ export function Editor({
     if (!found) throw new Error("The editor is not open.");
     return found;
   };
+  const post = (id: string, { name, data }: { name: string; data: string }) =>
+    frame.current?.contentWindow?.postMessage(
+      { type: `${id}:open`, name, bytes: decode(data).buffer },
+      location.origin,
+    );
   const save = async () => {
     if (waiting.current) throw new Error("A save is already running.");
     const bytes = new Promise<string>((done) => (waiting.current = done));
@@ -116,6 +114,33 @@ export function Editor({
   useImperativeHandle(ref, () => ({
     request: (method, params) => api().request(method, params),
     save,
+    reload: async () => {
+      if (!app || state !== "ready") return false;
+      const found = await invoke<{ name: string; data: string }>(
+        "document_bytes",
+        { data: { id } },
+      );
+      if (editorFor(found.name)?.id !== app.id) return false;
+      const page = frame.current;
+      // A closed editor never answers, and the app must not wait for it.
+      const given = async () => {
+        for (let i = 0; i < 100 && frame.current === page; i++) await pause(50);
+        return false;
+      };
+      const done = await Promise.race([
+        reopen(
+          app.id,
+          (m, p) => api().request(m, p),
+          found.name,
+          () => post(app.id, found),
+        ),
+        given(),
+      ]);
+      // "Try again" must not bring the old version back.
+      if (done) Object.assign(file, found);
+      counted.current = { pages: 1, at: 0, when: 0 };
+      return done;
+    },
     select: async (raw) => {
       if (app) await restoreSelection(app.id, (m, p) => api().request(m, p), raw);
     },
@@ -152,7 +177,9 @@ export function Editor({
     invoke<{ name: string; data: string }>("document_bytes", { data: { id } })
       .then((found) => {
         if (!live) return;
-        if (editorFor(found.name)?.id === "wordcraft") prepareWord(sideBySide);
+        const editor = editorFor(found.name)?.id;
+        if (editor === "wordcraft") prepareWord(sideBySide);
+        if (editor === "gridcraft") prepareGrid();
         setFile(found);
       })
       .catch((e) => {
@@ -175,16 +202,10 @@ export function Editor({
       setState("failed");
     };
     const open = async () => {
-      const bytes = decode(file.data);
-      // GridCraft has no way to add a font.
-      if (app.id !== "gridcraft")
-        await addArabic((m, p) => api().request(m, p)).catch((e) =>
-          console.error(e),
-        );
-      frame.current?.contentWindow?.postMessage(
-        { type: `${app.id}:open`, name: file.name, bytes: bytes.buffer },
-        location.origin,
+      await addFonts(app.id, async (m, p) => api().request(m, p)).catch((e) =>
+        console.error(e),
       );
+      post(app.id, file);
       for (let tries = 0; live && tries < 150; tries++) {
         await pause(100);
         try {
@@ -218,7 +239,12 @@ export function Editor({
         return;
       const message = event.data;
       if (message?.type === `${app.id}:ready`) {
-        rest = keepAwake(frame.current!.contentWindow!);
+        const sleep = keepAwake(frame.current!.contentWindow!);
+        const leave = followTheme(app.id, async (m, p) => api().request(m, p));
+        rest = () => {
+          sleep();
+          leave();
+        };
         void open();
       }
       if (message?.type === `${app.id}:failed`) fail(String(message.error));

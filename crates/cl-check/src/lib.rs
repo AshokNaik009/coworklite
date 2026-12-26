@@ -1,3 +1,8 @@
+mod dates;
+mod words;
+
+pub use dates::{Period, periods, wrong_about_dates};
+
 use cl_types::Result;
 use regex::Regex;
 use rust_decimal::Decimal;
@@ -81,14 +86,44 @@ struct Fact {
     key: String,
     raw: String,
     ambiguous: bool,
+    /// Set when the number may be written as a word in the other language.
+    word: Option<Spelled>,
 }
 
-fn facts(text: &str) -> Result<Vec<Fact>> {
+struct Spelled {
+    value: u8,
+    ordinal: bool,
+}
+
+/// Stands where "st", "nd", "rd" or "th" was.
+const ORDINAL: char = '\u{e000}';
+
+/// A small whole number that is not a price, a fraction, a time or a part of
+/// a longer reference.
+fn spelled(key: &str, before: &str, after: &str) -> Result<Option<Spelled>> {
+    let Some(value) = key.parse::<u8>().ok().filter(|n| (1..100).contains(n)) else {
+        return Ok(None);
+    };
+    let money = "aed|usd|eur|gbp|sar|qar|omr|kwd|bhd|inr|dhs?|dirhams?|dollars?|euros?|pounds?|riyals?|rials?|fils|cents?";
+    let strict = Regex::new(&format!(r"(?:\b(?:{money})\.?\s*|[$€£]\s*|[/:.,+#-])$"))?
+        .is_match(before)
+        || Regex::new(&format!(
+            r"^(?:\s*(?:{money}|hundred|thousand|million|billion|per cent|درهم|دراهم)\b|\s*[$€£%]|[/:.,-]\d)"
+        ))?
+        .is_match(after);
+    Ok((!strict).then(|| Spelled {
+        value,
+        ordinal: after.starts_with(ORDINAL),
+    }))
+}
+
+/// `words` asks which figures may be written as words, for one side only.
+fn facts(text: &str, words: bool) -> Result<Vec<Fact>> {
     let mut s = normalize(text).to_lowercase();
     for (pattern, replacement) in [
         (r"</?\d+>", " "),
         (r"\b(aed|usd|eur|gbp|sar|dhs|dh)(\d)", "$1 $2"),
-        (r"\b(\d+)(?:st|nd|rd|th)\b", "$1"),
+        (r"\b(\d+)(?:st|nd|rd|th)\b", "$1\u{e000}"),
     ] {
         s = Regex::new(pattern)?
             .replace_all(&s, replacement)
@@ -96,13 +131,14 @@ fn facts(text: &str) -> Result<Vec<Fact>> {
     }
     let months = MONTHS.join("|");
     let pattern = format!(
-        r"(?P<id>\b784-?\d{{4}}-?\d{{7}}-?\d\b)|(?P<phone>\+[0-9](?:[ -]?[0-9]){{6,14}})|\b(?P<date>\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}/\d{{1,2}}/\d{{4}}|\d{{1,2}} (?:{months}) \d{{4}}|(?:{months}) \d{{1,2}},? \d{{4}})\b|(?P<code>\b[a-z]+-?[0-9]+[a-z0-9-]*\b|\b[0-9]+[a-z]+[a-z0-9-]*\b)|(?P<num>[0-9]+(?:,[0-9]{{3}})*(?:\.[0-9]+)?)(?P<pct>\s*(?:%|percent\b|في المائة))?"
+        r"(?P<id>\b784-?\d{{4}}-?\d{{7}}-?\d\b)|(?P<phone>\+[0-9](?:[ -]?[0-9]){{6,14}})|\b(?P<date>\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}/\d{{1,2}}/\d{{4}}|\d{{1,2}}\u{{e000}}? (?:{months}) \d{{4}}|(?:{months}) \d{{1,2}}\u{{e000}}?,? \d{{4}})\b|(?P<code>\b[a-z]+-?[0-9]+[a-z0-9-]*\b|\b[0-9]+[a-z]+[a-z0-9-]*\b)|(?P<num>[0-9]+(?:,[0-9]{{3}})*(?:\.[0-9]+)?)(?P<pct>\s*(?:%|percent\b|في المائة))?"
     );
     let re = Regex::new(&pattern)?;
     let mut result = Vec::new();
     for cap in re.captures_iter(&s) {
-        let raw = cap[0].to_owned();
+        let raw = cap[0].replace(ORDINAL, "");
         let mut ambiguous = false;
+        let mut word = None;
         let key = if cap.name("id").is_some() || cap.name("phone").is_some() {
             raw.replace(['-', ' '], "")
         } else if cap.name("date").is_some() {
@@ -130,10 +166,15 @@ fn facts(text: &str) -> Result<Vec<Fact>> {
             }
         } else if let Some(num) = cap.name("num") {
             let number = Decimal::from_str_exact(&num.as_str().replace(',', ""))?.normalize();
-            format!(
-                "{number}{}",
-                if cap.name("pct").is_some() { "%" } else { "" }
-            )
+            if cap.name("pct").is_some() {
+                format!("{number}%")
+            } else {
+                let key = number.to_string();
+                if words && num.as_str() == key {
+                    word = spelled(&key, &s[..num.start()], &s[num.end()..])?;
+                }
+                key
+            }
         } else {
             raw.to_uppercase()
         };
@@ -141,6 +182,7 @@ fn facts(text: &str) -> Result<Vec<Fact>> {
             key,
             raw,
             ambiguous,
+            word,
         });
     }
     Ok(result)
@@ -157,10 +199,29 @@ pub fn leftovers(text: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Use up one number word that says the same as this figure.
+fn as_word(fact: &Fact, words: &mut Vec<words::Word>) -> bool {
+    let Some(want) = &fact.word else { return false };
+    // "5th" needs an ordinal. "Clause 5" and "5 days" may be either.
+    let at = words
+        .iter()
+        .position(|w| w.value == want.value && (w.ordinal || !want.ordinal));
+    at.map(|i| words.remove(i)).is_some()
+}
+
+/// Compare the figures, dates and codes of a text and its translation. A
+/// small figure may be a word on the Arabic side; everything else must match
+/// exactly.
 pub fn check_segment(src: &str, tgt: &str) -> Result<Vec<Value>> {
-    let mut found = facts(tgt)?;
+    // Only the English side can have a figure that the other side spells out.
+    let mut words = words::spare(src, tgt)?;
+    let (from_words, to_words) = match words.is_empty() {
+        true => (false, false),
+        false => (words::is_arabic(tgt), words::is_arabic(src)),
+    };
+    let mut found = facts(tgt, to_words)?;
     let mut result = Vec::new();
-    for expected in facts(src)? {
+    for expected in facts(src, from_words)? {
         if expected.ambiguous {
             result.push(
                 json!({"rule":"DATE_AMBIGUOUS","expected":expected.raw,"severity":"warning"}),
@@ -175,11 +236,14 @@ pub fn check_segment(src: &str, tgt: &str) -> Result<Vec<Value>> {
             {
                 result.push(json!({"rule":"FACT_FORMAT","expected":expected.raw,"found":f.raw,"severity":"warning"}));
             }
-        } else {
+        } else if !as_word(&expected, &mut words) {
             result.push(json!({"rule":"FACT_MISSING","expected":expected.raw,"severity":"error"}));
         }
     }
     for extra in found {
+        if as_word(&extra, &mut words) {
+            continue;
+        }
         result.push(json!({"rule":"FACT_EXTRA","found":extra.raw,"severity":"error"}));
     }
     let tags = Regex::new(r"</?\d+>")?;

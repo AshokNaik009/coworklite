@@ -386,10 +386,30 @@ pub fn skill_request(skill: &Skill, source: &str, wish: &str) -> (Value, Value) 
 pub fn skill_request_near(
     skill: &Skill,
     source: &str,
+    wish: &str,
     before: &str,
     names: &[Value],
 ) -> (Value, Value) {
-    request_with(skill, source, "", before, names)
+    request_with(skill, source, wish, before, names)
+}
+
+/// Ask once more, with what code found wrong in the first answer. That text can
+/// quote the document, so it travels as data and not as an instruction.
+pub fn skill_retry(messages: &Value, problems: &[String]) -> Value {
+    let mut messages = messages.clone();
+    let data = messages[1]["content"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    if let Some(mut data) = data
+        && let Some(system) = messages[0]["content"].as_str().map(String::from)
+    {
+        data["problems"] = json!(problems);
+        messages[0]["content"] = json!(format!(
+            "{system}\nThe field problems lists what a check found wrong in an earlier attempt at this source. Answer again without those problems."
+        ));
+        messages[1]["content"] = json!(data.to_string());
+    }
+    messages
 }
 
 fn request_with(
@@ -537,6 +557,27 @@ mod tests {
             assert_eq!(list(provider, &url, key).unwrap().len(), 2);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_second_try_carries_the_problems_as_data() {
+        let skill: Skill = serde_json::from_value(json!({"id":"t","title":"T","version":1,
+            "prompt":"Translate","checks":[],"temperature":0.0,"max_output_tokens":10}))
+        .unwrap();
+        let names = [json!({"name":"A","spelling":"أ"})];
+        let (first, _) = skill_request_near(&skill, "Rent", "polite", "Before", &names);
+        let again = skill_retry(&first, &["5,000 is missing".into()]);
+        assert!(!again[0].to_string().contains("5,000"));
+        let data: Value = serde_json::from_str(again[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(data["problems"][0], "5,000 is missing");
+        assert_eq!(
+            (&data["source"], &data["request"]),
+            (&json!("Rent"), &json!("polite"))
+        );
+        assert_eq!(
+            (&data["neighbours"][0], &data["names"][0]["name"]),
+            (&json!("Before"), &json!("A"))
+        );
     }
 
     #[test]

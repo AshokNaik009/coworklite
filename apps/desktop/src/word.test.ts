@@ -20,14 +20,20 @@ test("finds the place in a document from the pages on screen", () => {
 
 test("folds the ribbon side by side and gives the person's choice back", () => {
   const start = 'tab = "Home"\nribbonCollapsed = false\nshowDiscord = true\n[ribbon]\na = 1\n';
-  const both = wordSettings(start, null, true);
+  const both = wordSettings(start, null, true, true);
   expect(both.text).toContain("ribbonCollapsed = true");
   expect(both.text).toContain("showDiscord = false");
   expect(both.own).toBe("false");
   // The second editor must not mistake the fold for the person's choice.
-  expect(wordSettings(both.text, both.own, true).own).toBe("false");
-  const back = wordSettings(both.text, both.own, false);
+  expect(wordSettings(both.text, both.own, true, true).own).toBe("false");
+  const back = wordSettings(both.text, both.own, false, false);
   expect(back.text).toContain("ribbonCollapsed = false");
   expect(back.own).toBeNull();
-  expect(wordSettings("[ribbon]\n", null, false).text).toBe("showDiscord = false\n[ribbon]\n");
+  expect(wordSettings("[ribbon]\n", null, false, false).text).toBe(
+    'showDiscord = false\ntheme = "light"\n[ribbon]\n',
+  );
+  // The app's look, not the system's.
+  expect(both.text).toContain('theme = "dark"');
+  expect(back.text).toContain('theme = "light"');
+  expect(back.text).not.toContain('theme = "dark"');
 });

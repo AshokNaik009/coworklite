@@ -1,4 +1,6 @@
 /** Settings and scrolling of the embedded WordCraft, from the outside. */
+import { isDark } from "./look";
+
 const FILE = "wordcraft/config.toml";
 const OWN = "ribbonBeforeTranslation";
 
@@ -13,9 +15,15 @@ function put(text: string, key: string, value: string) {
 
 /** The settings to start with. Side by side the ribbon starts folded, and the
     person's own choice comes back in the full editor. */
-export function wordSettings(text: string, own: string | null, sideBySide: boolean) {
+export function wordSettings(
+  text: string,
+  own: string | null,
+  sideBySide: boolean,
+  dark: boolean,
+) {
   const now = /^ribbonCollapsed = (true|false)$/m.exec(text)?.[1] ?? "false";
   let next = put(text || "schema_version = 1\n", "showDiscord", "false");
+  next = put(next, "theme", dark ? '"dark"' : '"light"');
   if (sideBySide) next = put(next, "ribbonCollapsed", "true");
   else if (own) next = put(next, "ribbonCollapsed", own);
   return { text: next, own: sideBySide ? (own ?? now) : null };
@@ -27,6 +35,7 @@ export function prepareWord(sideBySide: boolean) {
     localStorage.getItem(FILE) ?? "",
     localStorage.getItem(OWN),
     sideBySide,
+    isDark(),
   );
   localStorage.setItem(FILE, next.text);
   if (next.own) localStorage.setItem(OWN, next.own);
